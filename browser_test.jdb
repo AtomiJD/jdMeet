@@ -1,0 +1,77 @@
+' A call between two participants in a real Chrome with a simulated camera,
+' microphone and screen.
+'
+'   JDBASIC_PATH=<jdBasic>/lib jdBasic <full path>/browser_test.jdb
+' Chrome needs absolute paths, so the script is named by its full path.
+IMPORT TESTKIT, JDWEB
+
+DIM PORT AS INTEGER = 18531
+' How long the call stays open after the report, to look at it.
+DIM KEEP_MS AS DOUBLE = VAL("" + GETENV$("MEET_TEST_KEEP_MS"))
+DIM CHROME$ = "" + GETENV$("CHROME")
+IF CHROME$ = "" THEN CHROME$ = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+DIM gArgs AS ARRAY = OS.ARGS()
+DIM gDir$ = PATH.DIRNAME$(gArgs[0])
+DIM gRun$ = PATH.JOIN$(PATH.JOIN$(gDir$, "tmp"), "browser-" + STR$(CLNG(NOW_EPOCH())))
+MKDIR gRun$
+TXTWRITER PATH.JOIN$(gRun$, "meet.json"), JSON.STRINGIFY$({ "port": PORT, "data": PATH.JOIN$(gRun$, "data"), "test_pages": PATH.JOIN$(gDir$, "test") })
+SETENV "MEET_WORKER_KEY", "test-worker-key-0123456789"
+DIM gServer AS DOUBLE = OS.SPAWN(OS.SELF$(), [PATH.JOIN$(gDir$, "meet.jdb"), PATH.JOIN$(gRun$, "meet.json")])
+SLEEP 3000
+
+FUNC Post(path$, headers AS MAP, body AS MAP) AS MAP
+    RETURN JDWEB.FETCH(PORT, "POST", path$, JSON.STRINGIFY$(body), headers)
+ENDFUNC
+
+FUNC Record(meeting_id AS DOUBLE) AS MAP
+    DIM r AS MAP = JDWEB.FETCH(PORT, "GET", "/worker/record/" + STR$(meeting_id), "", { "X-Worker-Key": "test-worker-key-0123456789" })
+    RETURN JSON.PARSE(r{"body"})
+ENDFUNC
+
+SUB Run()
+    DIM nobody AS MAP
+    DIM r AS MAP = Post("/api/login", nobody, { "name": "Host", "password": "pw-host" })
+    r = Post("/api/meetings", { "Cookie": "jdwsession=" + JDWEB.COOKIE_OF$(r, "jdwsession") }, { "title": "Browsertest", "claude": TRUE })
+    DIM made AS MAP = JSON.PARSE(r{"body"})
+    DIM flags AS ARRAY = ["--headless=new", "--user-data-dir=" + PATH.JOIN$(gRun$, "chrome"), "--no-first-run", "--window-size=1800,900", _
+        "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required", _
+        "--auto-select-desktop-capture-source=Entire screen", "--remote-debugging-port=18532", _
+        "http://127.0.0.1:" + STR$(PORT) + "/test/index.html?token=" + made{"token"}]
+    DIM browser AS DOUBLE = OS.SPAWN(CHROME$, flags)
+    DIM record AS MAP
+    DIM report$ = ""
+    DIM waited AS INTEGER = 0
+    DIM i AS INTEGER = 0
+    FOR waited = 1 TO 70
+        SLEEP 1000
+        record = Record(made{"id"})
+        DIM entries AS ARRAY = record{"entries"}
+        FOR i = 0 TO LEN(entries) - 1
+            IF entries[i]{"name"} = "Report" THEN report$ = entries[i]{"body"}
+        NEXT i
+        IF report$ <> "" THEN EXITFOR
+    NEXT waited
+    PRINT "report: " + report$
+    TESTKIT.SUITE("call in the browser")
+    TESTKIT.NE(report$, "", "the page reported")
+    IF report$ = "" THEN EXITSUB
+    DIM found AS MAP = JSON.PARSE(report$)
+    DIM names AS ARRAY = MAP.KEYS(found)
+    FOR i = 0 TO LEN(names) - 1
+        DIM name$ = names[i]
+        TESTKIT.ISTRUE(found{name$} = TRUE, name$)
+    NEXT i
+    SLEEP KEEP_MS
+    DIM closed AS BOOLEAN = OS.KILL(browser)
+    TESTKIT.ISTRUE(LEN(record{"clips"}) > 0, "speech clips arrived: " + STR$(LEN(record{"clips"})))
+ENDSUB
+
+TRY
+    Run()
+CATCH
+    TESTKIT.ISTRUE(FALSE, "stopped: " + ERRMSG$)
+ENDTRY
+DIM gFailed AS DOUBLE = TESTKIT.REPORT()
+DIM gKilled AS BOOLEAN = OS.KILL(gServer)
+PRINT gRun$
+IF gFailed > 0 THEN END 1

@@ -1,0 +1,10 @@
+' Makes a random password for a host and writes two files: the sign-in for
+' the person, and name and hash for add_host.jdb.
+'
+'   jdBasic make_host.jdb <name> <sign-in file> <hash file> <address of the server>
+IMPORT SECRET
+DIM gArgs AS ARRAY = OS.ARGS()
+DIM gPw$ = SECRET.TOKEN$(18)
+TXTWRITER gArgs[2], gArgs[4] + CHR$(10) + "Name: " + gArgs[1] + CHR$(10) + "Password: " + gPw$ + CHR$(10)
+TXTWRITER gArgs[3], gArgs[1] + CHR$(10) + SECRET.HASH$(gPw$) + CHR$(10)
+PRINT "written"

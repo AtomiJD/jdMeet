@@ -1,0 +1,113 @@
+' HMAC-SHA1 (RFC 2104, RFC 3174) as Base64, the form coturn expects for its
+' time-limited credentials.
+EXPORT MODULE HMACSHA1
+
+FUNC Digest(message AS ARRAY) AS ARRAY
+    DIM mask AS DOUBLE = 4294967295
+    DIM data AS ARRAY = []
+    DIM i AS INTEGER = 0
+    FOR i = 0 TO LEN(message) - 1
+        PUSH(data, message[i])
+    NEXT i
+    DIM n_bits AS DOUBLE = LEN(message) * 8
+    PUSH(data, 128)
+    DO WHILE LEN(data) MOD 64 <> 56
+        PUSH(data, 0)
+    LOOP
+    FOR i = 7 TO 0 STEP -1
+        PUSH(data, (n_bits SHR (i * 8)) BAND 255)
+    NEXT i
+    DIM h0 AS DOUBLE = 1732584193
+    DIM h1 AS DOUBLE = 4023233417
+    DIM h2 AS DOUBLE = 2562383102
+    DIM h3 AS DOUBLE = 271733878
+    DIM h4 AS DOUBLE = 3285377520
+    DIM block AS INTEGER = 0
+    FOR block = 0 TO LEN(data) - 64 STEP 64
+        DIM w AS ARRAY = []
+        FOR i = 0 TO 15
+            PUSH(w, data[block + i * 4] * 16777216 + data[block + i * 4 + 1] * 65536 + data[block + i * 4 + 2] * 256 + data[block + i * 4 + 3])
+        NEXT i
+        FOR i = 16 TO 79
+            PUSH(w, ROTL(((w[i - 3] BXOR w[i - 8]) BXOR w[i - 14]) BXOR w[i - 16], 1, 32) BAND mask)
+        NEXT i
+        DIM a AS DOUBLE = h0
+        DIM b AS DOUBLE = h1
+        DIM c AS DOUBLE = h2
+        DIM d AS DOUBLE = h3
+        DIM g AS DOUBLE = h4
+        FOR i = 0 TO 79
+            DIM f AS DOUBLE = 0
+            DIM k AS DOUBLE = 0
+            IF i < 20 THEN
+                f = (b BAND c) BOR ((b BXOR mask) BAND d)
+                k = 1518500249
+            ELSEIF i < 40 THEN
+                f = (b BXOR c) BXOR d
+                k = 1859775393
+            ELSEIF i < 60 THEN
+                f = ((b BAND c) BOR (b BAND d)) BOR (c BAND d)
+                k = 2400959708
+            ELSE
+                f = (b BXOR c) BXOR d
+                k = 3395469782
+            ENDIF
+            DIM t AS DOUBLE = ((ROTL(a, 5, 32) BAND mask) + f + g + k + w[i]) BAND mask
+            g = d
+            d = c
+            c = ROTL(b, 30, 32) BAND mask
+            b = a
+            a = t
+        NEXT i
+        h0 = (h0 + a) BAND mask
+        h1 = (h1 + b) BAND mask
+        h2 = (h2 + c) BAND mask
+        h3 = (h3 + d) BAND mask
+        h4 = (h4 + g) BAND mask
+    NEXT block
+    DIM out AS ARRAY = []
+    DIM words AS ARRAY = [h0, h1, h2, h3, h4]
+    FOR i = 0 TO 19
+        PUSH(out, (words[INT(i / 4)] SHR (24 - (i MOD 4) * 8)) BAND 255)
+    NEXT i
+    RETURN out
+ENDFUNC
+
+FUNC Bytes(text$) AS ARRAY
+    DIM out AS ARRAY = []
+    DIM i AS INTEGER = 0
+    FOR i = 0 TO LEN(text$) - 1
+        PUSH(out, ASC(MID$(text$, i, 1)))
+    NEXT i
+    RETURN out
+ENDFUNC
+
+' key$ and message$ are ASCII text.
+EXPORT FUNC BASE64$(key$, message$)
+    DIM key AS ARRAY = Bytes(key$)
+    IF LEN(key) > 64 THEN key = Digest(key)
+    DO WHILE LEN(key) < 64
+        PUSH(key, 0)
+    LOOP
+    DIM inner AS ARRAY = []
+    DIM outer AS ARRAY = []
+    DIM i AS INTEGER = 0
+    FOR i = 0 TO 63
+        PUSH(inner, key[i] BXOR 54)
+        PUSH(outer, key[i] BXOR 92)
+    NEXT i
+    DIM body AS ARRAY = Bytes(message$)
+    FOR i = 0 TO LEN(body) - 1
+        PUSH(inner, body[i])
+    NEXT i
+    DIM first AS ARRAY = Digest(inner)
+    FOR i = 0 TO 19
+        PUSH(outer, first[i])
+    NEXT i
+    DIM last AS ARRAY = Digest(outer)
+    DIM raw$ = ""
+    FOR i = 0 TO 19
+        raw$ = raw$ + CHR$(last[i])
+    NEXT i
+    RETURN CODEC.BASE64_ENCODE$(raw$)
+ENDFUNC

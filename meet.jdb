@@ -1,0 +1,638 @@
+' jdMeet - the meeting server. It signs hosts in, hands out invitation links,
+' passes WebRTC signals between the participants and keeps what was said,
+' written and shown. Sound and picture go directly between the browsers.
+'
+' Claude takes part through bridge.jdb, which fetches speech clips and
+' questions from the /worker routes and posts text back.
+'
+'   JDBASIC_PATH=<jdBasic>/lib jdBasic meet.jdb [config.json]
+'
+' Environment: MEET_WORKER_KEY, the key of the bridge (required), and
+' MEET_TURN_SECRET, shared with coturn (only with "turn" in the config).
+'
+' With "secure" in the config nobody claims an account by signing in; hosts
+' are made with add_host.jdb.
+IMPORT JDWEB, SECRET, HMACSHA1
+
+DIM gArgs AS ARRAY = OS.ARGS()
+DIM gAppDir$ = PATH.DIRNAME$(gArgs[0])
+DIM gCfgPath$ = PATH.JOIN$(gAppDir$, "meet.json")
+IF LEN(gArgs) > 1 THEN gCfgPath$ = gArgs[1]
+DIM gCfg AS MAP = JSON.PARSE(TXTREADER$(gCfgPath$))
+DIM gStatic$ = PATH.JOIN$(gAppDir$, "static")
+DIM gData$ = CfgText$("data", "data")
+DIM gSecure AS BOOLEAN = (CfgText$("secure", "FALSE") = "TRUE")
+DIM gWorkerKey$ = "" + GETENV$("MEET_WORKER_KEY")
+DIM gTurnSecret$ = "" + GETENV$("MEET_TURN_SECRET")
+DIM gFrames$ = "'none'"
+IF CfgText$("test_pages", "") <> "" THEN gFrames$ = "'self'"
+
+' A participant counts as present for this long after the last sync.
+DIM PRESENT_MS AS DOUBLE = 12000
+DIM MAX_CLIP AS DOUBLE = 900000
+DIM MAX_SHOT AS DOUBLE = 1500000
+DIM MAX_PEOPLE AS DOUBLE = 6
+' What one meeting may store, and how many questions it may put to Claude.
+DIM MAX_MEETING AS DOUBLE = 600000000
+DIM MAX_ASKS AS DOUBLE = 300
+' An invitation is valid for a week; a call nobody was in for a day ends.
+DIM LINK_MS AS DOUBLE = 604800000
+DIM IDLE_MS AS DOUBLE = 86400000
+' A call with a date opens for guests this long before it, ends when everyone
+' has been away for a while, and at the latest a day after its date.
+DIM EARLY_MS AS DOUBLE = 900000
+DIM EMPTY_MS AS DOUBLE = 7200000
+DIM MAX_AHEAD_MS AS DOUBLE = 31622400000
+' How long the host finds minutes and transcript on the server: 90 days.
+DIM MINUTES_MS AS DOUBLE = 7776000000
+
+DIM gState AS MAP
+gState{"worker_seen"} = 0
+
+IF LEN(gWorkerKey$) < 24 THEN
+    PRINT "MEET_WORKER_KEY is missing or shorter than 24 characters."
+    END 1
+ENDIF
+MKDIR gData$
+DIM gDb AS DOUBLE = SQL.OPEN(PATH.JOIN$(gData$, "meet.db"))
+IF gDb = 0 THEN
+    PRINT "Cannot open the database: " + SQL.ERRMSG$(0)
+    END 1
+ENDIF
+JDWEB.AUTH_INIT(gDb)
+CreateTables()
+
+SUB CreateTables()
+    SQL.EXEC(gDb, "PRAGMA journal_mode = WAL")
+    SQL.EXEC(gDb, "CREATE TABLE IF NOT EXISTS meetings (id INTEGER PRIMARY KEY AUTOINCREMENT, " + _
+        "token TEXT NOT NULL UNIQUE, title TEXT NOT NULL, host TEXT NOT NULL, claude INTEGER NOT NULL DEFAULT 1, " + _
+        "created_ms INTEGER NOT NULL, ended_ms INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0)")
+    SQL.EXEC(gDb, "CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY AUTOINCREMENT, " + _
+        "meeting_id INTEGER NOT NULL, key_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL, consent_ms INTEGER NOT NULL, " + _
+        "seen_ms INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT '{}')")
+    SQL.EXEC(gDb, "CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, " + _
+        "to_id INTEGER NOT NULL, from_id INTEGER NOT NULL, payload TEXT NOT NULL)")
+    SQL.EXEC(gDb, "CREATE INDEX IF NOT EXISTS signals_to ON signals (to_id, id)")
+    SQL.EXEC(gDb, "CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY AUTOINCREMENT, " + _
+        "meeting_id INTEGER NOT NULL, person_id INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, " + _
+        "body TEXT NOT NULL, t0 INTEGER NOT NULL, t1 INTEGER NOT NULL)")
+    SQL.EXEC(gDb, "CREATE INDEX IF NOT EXISTS entries_meeting ON entries (meeting_id, id)")
+    SQL.EXEC(gDb, "CREATE TABLE IF NOT EXISTS clips (id INTEGER PRIMARY KEY AUTOINCREMENT, " + _
+        "meeting_id INTEGER NOT NULL, person_id INTEGER NOT NULL, t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, " + _
+        "done INTEGER NOT NULL DEFAULT 0)")
+    SQL.EXEC(gDb, "CREATE TABLE IF NOT EXISTS asks (id INTEGER PRIMARY KEY AUTOINCREMENT, " + _
+        "meeting_id INTEGER NOT NULL, entry_id INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)")
+    SQL.EXEC(gDb, "CREATE TABLE IF NOT EXISTS minutes (meeting_id INTEGER PRIMARY KEY, body TEXT NOT NULL, created_ms INTEGER NOT NULL)")
+    SQL.EXEC(gDb, "CREATE TABLE IF NOT EXISTS host_links (token_hash TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_ms INTEGER NOT NULL)")
+    DIM spoken AS ARRAY = SQL.TABLE(gDb, "SELECT COUNT(*) FROM pragma_table_info('minutes') WHERE name = 'transcript'")
+    IF spoken[0, 0] = 0 THEN SQL.EXEC(gDb, "ALTER TABLE minutes ADD COLUMN transcript TEXT NOT NULL DEFAULT ''")
+    DIM dated AS ARRAY = SQL.TABLE(gDb, "SELECT COUNT(*) FROM pragma_table_info('meetings') WHERE name = 'starts_ms'")
+    IF dated[0, 0] = 0 THEN SQL.EXEC(gDb, "ALTER TABLE meetings ADD COLUMN starts_ms INTEGER NOT NULL DEFAULT 0")
+ENDSUB
+
+' ---- helpers ----
+
+FUNC CfgText$(key$, fallback$)
+    IF NOT MAP.EXISTS(gCfg, key$) THEN RETURN fallback$
+    RETURN TRIM$("" + gCfg{key$})
+ENDFUNC
+
+FUNC ESC$(s$)
+    RETURN REPLACE$(s$, "'", "''")
+ENDFUNC
+
+FUNC FIELD$(obj AS MAP, key$)
+    IF NOT MAP.EXISTS(obj, key$) THEN RETURN ""
+    RETURN TRIM$("" + obj{key$})
+ENDFUNC
+
+FUNC Num$(n AS DOUBLE)
+    RETURN STR$(CLNG(n))
+ENDFUNC
+
+FUNC IdOf$(obj AS MAP, key$)
+    RETURN Num$(VAL(FIELD$(obj, key$)))
+ENDFUNC
+
+FUNC NowMs() AS DOUBLE
+    RETURN INT(NOW_EPOCH() * 1000)
+ENDFUNC
+
+FUNC BodyOf(request AS MAP) AS MAP
+    DIM blank AS MAP
+    DIM text$ = request{"body"}
+    IF LEFT$(TRIM$(text$), 1) <> "{" THEN RETURN blank
+    TRY
+        blank = JSON.PARSE(text$)
+    CATCH
+        blank = {}
+    ENDTRY
+    RETURN blank
+ENDFUNC
+
+FUNC Fail(message$, status AS DOUBLE = 400) AS MAP
+    RETURN JDWEB.REPLY_JSON({ "error": message$ }, status)
+ENDFUNC
+
+FUNC LastId() AS DOUBLE
+    DIM rows AS ARRAY = SQL.TABLE(gDb, "SELECT last_insert_rowid()")
+    RETURN rows[0, 0]
+ENDFUNC
+
+FUNC FirstRow(query$) AS MAP
+    DIM blank AS MAP
+    DIM rows AS ARRAY = SQL.QUERY(gDb, query$)
+    IF LEN(rows) = 0 THEN RETURN blank
+    RETURN rows[0]
+ENDFUNC
+
+FUNC Page(name$) AS MAP
+    DIM out AS MAP = JDWEB.REPLY(BINREADER$(PATH.JOIN$(gStatic$, name$)))
+    RETURN JDWEB.HEADER(out, "Cache-Control", "no-store")
+ENDFUNC
+
+FUNC MeetingDir$(meeting_id$)
+    DIM folder$ = PATH.JOIN$(gData$, "m" + meeting_id$)
+    MKDIR folder$
+    RETURN folder$
+ENDFUNC
+
+' The headers every response carries.
+FUNC Secured(request AS MAP) AS MAP
+    DIM out AS MAP
+    out{"Content-Security-Policy"} = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors " + gFrames$
+    out{"X-Content-Type-Options"} = "nosniff"
+    out{"Referrer-Policy"} = "no-referrer"
+    RETURN out
+ENDFUNC
+
+' ---- hosts ----
+
+FUNC ShowHome(request AS MAP) AS MAP
+    RETURN Page("home.html")
+ENDFUNC
+
+FUNC ShowCall(request AS MAP) AS MAP
+    RETURN Page("call.html")
+ENDFUNC
+
+' The first account manages the other hosts.
+FUNC IsAdmin(name$) AS BOOLEAN
+    IF name$ = "" THEN RETURN FALSE
+    DIM first AS MAP = FirstRow("SELECT name FROM users ORDER BY id LIMIT 1")
+    RETURN FIELD$(first, "name") = name$
+ENDFUNC
+
+' Makes a link with which a person sets the password of a host account. A
+' new link for the same name replaces the one before; an existing password
+' stays valid until the link is used.
+FUNC InviteHost(request AS MAP) AS MAP
+    DIM admin$ = JDWEB.AUTH_USER$(gDb, request)
+    IF NOT IsAdmin(admin$) THEN RETURN Fail("not allowed", 403)
+    DIM name$ = FIELD$(BodyOf(request), "name")
+    IF name$ = "" ORELSE LEN(name$) > 40 THEN RETURN Fail("name required")
+    IF LCASE$(name$) = LCASE$(admin$) ORELSE LCASE$(name$) = "claude" THEN RETURN Fail("this name is taken", 409)
+    DIM known AS MAP = FirstRow("SELECT name FROM users WHERE LOWER(name) = LOWER('" + ESC$(name$) + "')")
+    IF MAP.EXISTS(known, "name") THEN name$ = known{"name"}
+    DIM token$ = SECRET.TOKEN$(24)
+    SQL.EXEC(gDb, "DELETE FROM host_links WHERE LOWER(name) = LOWER('" + ESC$(name$) + "')")
+    SQL.EXEC(gDb, "INSERT INTO host_links (token_hash, name, created_ms) VALUES ('" + CODEC.SHA256$(token$) + "', '" + ESC$(name$) + "', " + Num$(NowMs()) + ")")
+    RETURN JDWEB.REPLY_JSON({ "name": name$, "token": token$ })
+ENDFUNC
+
+' Takes the access of a host away and ends the calls of that host.
+FUNC RemoveHost(request AS MAP) AS MAP
+    DIM admin$ = JDWEB.AUTH_USER$(gDb, request)
+    IF NOT IsAdmin(admin$) THEN RETURN Fail("not allowed", 403)
+    DIM name$ = FIELD$(BodyOf(request), "name")
+    IF name$ = admin$ THEN RETURN Fail("not allowed", 403)
+    DIM is_host$ = " = '" + ESC$(name$) + "'"
+    SQL.EXEC(gDb, "DELETE FROM host_links WHERE name" + is_host$)
+    SQL.EXEC(gDb, "DELETE FROM sessions WHERE username" + is_host$)
+    SQL.EXEC(gDb, "DELETE FROM users WHERE name" + is_host$)
+    SQL.EXEC(gDb, "UPDATE meetings SET ended_ms = " + Num$(NowMs()) + " WHERE ended_ms = 0 AND host" + is_host$)
+    EndQuietly()
+    RETURN JDWEB.REPLY_JSON({ "ok": TRUE })
+ENDFUNC
+
+' Sets the password a person chose behind a host link; a link works once.
+FUNC AcceptHost(body AS MAP) AS MAP
+    DIM pw$ = FIELD$(body, "password")
+    IF LEN(pw$) < 12 ORELSE LEN(pw$) > 200 THEN RETURN Fail("password too short", 422)
+    DIM hash$ = CODEC.SHA256$(FIELD$(body, "invite"))
+    DIM link AS MAP = FirstRow("SELECT name FROM host_links WHERE token_hash = '" + hash$ + "' AND created_ms > " + Num$(NowMs() - LINK_MS))
+    IF NOT MAP.EXISTS(link, "name") THEN RETURN Fail("unknown link", 410)
+    IF SQL.EXEC(gDb, "DELETE FROM host_links WHERE token_hash = '" + hash$ + "'") <> 1 THEN RETURN Fail("unknown link", 410)
+    DIM name$ = ESC$(link{"name"})
+    SQL.EXEC(gDb, "INSERT OR IGNORE INTO users (name) VALUES ('" + name$ + "')")
+    SQL.EXEC(gDb, "UPDATE users SET salt = '', pass_hash = '" + ESC$(SECRET.HASH$(pw$)) + "' WHERE name = '" + name$ + "'")
+    SQL.EXEC(gDb, "DELETE FROM sessions WHERE username = '" + name$ + "'")
+    RETURN JDWEB.REPLY_JSON({ "name": link{"name"} })
+ENDFUNC
+
+' Signs a host in, or takes the new password of a person with a host link.
+FUNC Login(request AS MAP) AS MAP
+    DIM sent AS MAP = BodyOf(request)
+    IF MAP.EXISTS(sent, "invite") THEN RETURN AcceptHost(sent)
+    IF gSecure THEN
+        DIM known AS MAP = FirstRow("SELECT id FROM users WHERE pass_hash IS NOT NULL AND name = '" + ESC$(FIELD$(BodyOf(request), "name")) + "'")
+        IF NOT MAP.EXISTS(known, "id") THEN RETURN Fail("sign-in failed", 401)
+    ENDIF
+    RETURN JDWEB.AUTH_LOGIN(gDb, request, gSecure)
+ENDFUNC
+
+FUNC Logout(request AS MAP) AS MAP
+    RETURN JDWEB.AUTH_LOGOUT(gDb, request)
+ENDFUNC
+
+FUNC ListMeetings(request AS MAP) AS MAP
+    DIM host$ = JDWEB.AUTH_USER$(gDb, request)
+    IF host$ = "" THEN RETURN Fail("sign in first", 401)
+    DIM rows AS ARRAY = SQL.QUERY(gDb, "SELECT id, token, title, claude, starts_ms, created_ms, ended_ms, archived, EXISTS (SELECT 1 FROM minutes WHERE meeting_id = meetings.id) AS minutes FROM meetings WHERE host = '" + ESC$(host$) + "' ORDER BY ended_ms > 0, id DESC LIMIT 100")
+    DIM out AS MAP = { "name": host$, "meetings": rows, "claude_online": WorkerOnline() }
+    IF IsAdmin(host$) THEN
+        out{"hosts"} = SQL.QUERY(gDb, "SELECT name, 1 AS active FROM users WHERE name <> '" + ESC$(host$) + "' UNION ALL SELECT name, 0 AS active FROM host_links WHERE name NOT IN (SELECT name FROM users) AND created_ms > " + Num$(NowMs() - LINK_MS) + " ORDER BY name")
+    ENDIF
+    RETURN JDWEB.REPLY_JSON(out)
+ENDFUNC
+
+FUNC CreateMeeting(request AS MAP) AS MAP
+    DIM host$ = JDWEB.AUTH_USER$(gDb, request)
+    IF host$ = "" THEN RETURN Fail("sign in first", 401)
+    DIM body AS MAP = BodyOf(request)
+    DIM title$ = LEFT$(FIELD$(body, "title"), 120)
+    IF title$ = "" THEN RETURN Fail("title required")
+    DIM change$ = FIELD$(body, "token")
+    DIM with_claude$ = "1"
+    IF FIELD$(body, "claude") = "FALSE" THEN with_claude$ = "0"
+    DIM starts AS DOUBLE = 0
+    DIM asked$ = FIELD$(body, "starts_ms")
+    IF asked$ <> "" THEN
+        IF NOT REGEX.MATCH("^[0-9]{13}$", asked$) THEN RETURN Fail("starts_ms: 13 digits expected", 422)
+        starts = VAL(asked$)
+        IF starts < NowMs() - 3600000 ORELSE starts > NowMs() + MAX_AHEAD_MS THEN RETURN Fail("date out of range", 422)
+    ENDIF
+    ' With the token of a call still ahead, title and date of that call change
+    ' and its link stays.
+    IF change$ <> "" THEN
+        IF starts = 0 THEN RETURN Fail("date required", 422)
+        IF SQL.EXEC(gDb, "UPDATE meetings SET title = '" + ESC$(title$) + "', starts_ms = " + Num$(starts) + " WHERE ended_ms = 0 AND starts_ms > 0 AND host = '" + ESC$(host$) + "' AND token = '" + ESC$(change$) + "'") <> 1 THEN RETURN Fail("unknown meeting", 404)
+        RETURN JDWEB.REPLY_JSON({ "token": change$ })
+    ENDIF
+    DIM token$ = SECRET.TOKEN$(18)
+    SQL.EXEC(gDb, "INSERT INTO meetings (starts_ms, token, title, host, claude, created_ms) VALUES (" + Num$(starts) + ", '" + token$ + "', '" + ESC$(title$) + "', '" + ESC$(host$) + "', " + with_claude$ + ", " + Num$(NowMs()) + ")")
+    RETURN JDWEB.REPLY_JSON({ "id": LastId(), "token": token$ })
+ENDFUNC
+
+' Ends a call. With "remove" an ended call disappears with all it left here.
+FUNC EndMeeting(request AS MAP) AS MAP
+    DIM host$ = JDWEB.AUTH_USER$(gDb, request)
+    IF host$ = "" THEN RETURN Fail("sign in first", 401)
+    IF FIELD$(BodyOf(request), "remove") = "TRUE" THEN
+        DIM old AS MAP = FirstRow("SELECT id FROM meetings WHERE ended_ms > 0 AND host = '" + ESC$(host$) + "' AND token = '" + ESC$(FIELD$(BodyOf(request), "token")) + "'")
+        IF NOT MAP.EXISTS(old, "id") THEN RETURN Fail("unknown meeting", 404)
+        Purge(Num$(old{"id"}))
+        SQL.EXEC(gDb, "DELETE FROM minutes WHERE meeting_id = " + Num$(old{"id"}))
+        SQL.EXEC(gDb, "DELETE FROM meetings WHERE id = " + Num$(old{"id"}))
+        RETURN JDWEB.REPLY_JSON({ "ok": TRUE })
+    ENDIF
+    SQL.EXEC(gDb, "UPDATE meetings SET ended_ms = " + Num$(NowMs()) + " WHERE ended_ms = 0 AND host = '" + ESC$(host$) + "' AND token = '" + ESC$(FIELD$(BodyOf(request), "token")) + "'")
+    EndQuietly()
+    RETURN JDWEB.REPLY_JSON({ "ok": TRUE })
+ENDFUNC
+
+' Ends forgotten calls and removes the content of ended calls without Claude.
+SUB EndQuietly()
+    DIM now AS DOUBLE = NowMs()
+    SQL.EXEC(gDb, "DELETE FROM minutes WHERE created_ms < " + Num$(now - MINUTES_MS))
+    SQL.EXEC(gDb, "DELETE FROM host_links WHERE created_ms < " + Num$(now - LINK_MS))
+    SQL.EXEC(gDb, "UPDATE meetings SET ended_ms = " + Num$(now) + " WHERE ended_ms = 0 AND starts_ms > 0 AND (starts_ms < " + Num$(now - IDLE_MS) + " OR (starts_ms < " + Num$(now - EMPTY_MS) + " AND EXISTS (SELECT 1 FROM people p WHERE p.meeting_id = meetings.id AND p.seen_ms > meetings.starts_ms - " + Num$(EARLY_MS) + ") AND NOT EXISTS (SELECT 1 FROM people p WHERE p.meeting_id = meetings.id AND p.seen_ms > " + Num$(now - EMPTY_MS) + ")))")
+    SQL.EXEC(gDb, "UPDATE meetings SET ended_ms = " + Num$(now) + " WHERE ended_ms = 0 AND starts_ms = 0 AND (created_ms < " + Num$(now - LINK_MS) + " OR (EXISTS (SELECT 1 FROM people p WHERE p.meeting_id = meetings.id) AND NOT EXISTS (SELECT 1 FROM people p WHERE p.meeting_id = meetings.id AND p.seen_ms > " + Num$(now - IDLE_MS) + ")))")
+    DIM rows AS ARRAY = SQL.QUERY(gDb, "SELECT id FROM meetings WHERE claude = 0 AND archived = 0 AND ended_ms > 0")
+    DIM i AS INTEGER = 0
+    FOR i = 0 TO LEN(rows) - 1
+        Purge(Num$(rows[i]{"id"}))
+    NEXT i
+ENDSUB
+
+' Removes everything said, shown and written in an ended call. Title and
+' times stay in the list of the host.
+SUB Purge(meeting_id$)
+    DIM folder$ = PATH.JOIN$(gData$, "m" + meeting_id$)
+    DIM names AS ARRAY = []
+    DIM rows AS ARRAY = SQL.QUERY(gDb, "SELECT 'clip' || id || '.wav' AS file FROM clips WHERE meeting_id = " + meeting_id$ + " UNION ALL SELECT body AS file FROM entries WHERE kind = 'shot' AND meeting_id = " + meeting_id$)
+    DIM i AS INTEGER = 0
+    FOR i = 0 TO LEN(rows) - 1
+        DIM path$ = PATH.JOIN$(folder$, rows[i]{"file"})
+        IF FILE.EXISTS(path$) THEN KILL path$
+    NEXT i
+    SQL.EXEC(gDb, "DELETE FROM signals WHERE to_id IN (SELECT id FROM people WHERE meeting_id = " + meeting_id$ + ")")
+    SQL.EXEC(gDb, "DELETE FROM asks WHERE meeting_id = " + meeting_id$)
+    SQL.EXEC(gDb, "DELETE FROM clips WHERE meeting_id = " + meeting_id$)
+    SQL.EXEC(gDb, "DELETE FROM entries WHERE meeting_id = " + meeting_id$)
+    SQL.EXEC(gDb, "DELETE FROM people WHERE meeting_id = " + meeting_id$)
+    SQL.EXEC(gDb, "UPDATE meetings SET archived = 1 WHERE id = " + meeting_id$)
+ENDSUB
+
+' Counts n bytes against what a meeting may store; FALSE when it is full.
+FUNC TakeSpace(meeting_id$, n AS DOUBLE) AS BOOLEAN
+    RETURN SQL.EXEC(gDb, "UPDATE meetings SET bytes = bytes + " + Num$(n) + " WHERE id = " + meeting_id$ + " AND bytes + " + Num$(n) + " <= " + Num$(MAX_MEETING)) = 1
+ENDFUNC
+
+' ---- participants ----
+
+' What the lobby shows. The host of the call also gets the minutes.
+FUNC MeetingInfo(request AS MAP) AS MAP
+    DIM m AS MAP = FirstRow("SELECT id, host, title, claude, starts_ms, created_ms, ended_ms FROM meetings WHERE token = '" + ESC$(JDWEB.PARAM$(request, "token")) + "'")
+    IF NOT MAP.EXISTS(m, "title") THEN RETURN Fail("unknown meeting", 404)
+    DIM mine AS BOOLEAN = (JDWEB.AUTH_USER$(gDb, request) = m{"host"})
+    DIM out AS MAP = { "title": m{"title"}, "claude": m{"claude"}, "starts_ms": m{"starts_ms"}, "ended_ms": m{"ended_ms"}, "now": NowMs(), "opens_ms": 0 }
+    IF Expired(m) ANDALSO m{"ended_ms"} = 0 THEN out{"ended_ms"} = NowMs()
+    IF m{"starts_ms"} > 0 ANDALSO NOT mine THEN out{"opens_ms"} = m{"starts_ms"} - EARLY_MS
+    IF mine THEN
+        DIM kept AS MAP = FirstRow("SELECT body, transcript FROM minutes WHERE meeting_id = " + Num$(m{"id"}))
+        out{"minutes"} = FIELD$(kept, "body")
+        out{"transcript"} = FIELD$(kept, "transcript")
+    ENDIF
+    RETURN JDWEB.REPLY_JSON(out)
+ENDFUNC
+
+FUNC Expired(m AS MAP) AS BOOLEAN
+    IF m{"ended_ms"} > 0 THEN RETURN TRUE
+    IF m{"starts_ms"} > 0 THEN RETURN m{"starts_ms"} < NowMs() - IDLE_MS
+    RETURN m{"created_ms"} < NowMs() - LINK_MS
+ENDFUNC
+
+FUNC PresentSql$()
+    RETURN "gone = 0 AND seen_ms > " + Num$(NowMs() - PRESENT_MS)
+ENDFUNC
+
+FUNC JoinMeeting(request AS MAP) AS MAP
+    DIM body AS MAP = BodyOf(request)
+    DIM m AS MAP = FirstRow("SELECT id, host, title, claude, starts_ms, created_ms, ended_ms FROM meetings WHERE token = '" + ESC$(FIELD$(body, "token")) + "'")
+    IF NOT MAP.EXISTS(m, "id") THEN RETURN Fail("unknown meeting", 404)
+    IF Expired(m) THEN RETURN Fail("the meeting has ended", 410)
+    IF NowMs() < m{"starts_ms"} - EARLY_MS ANDALSO JDWEB.AUTH_USER$(gDb, request) <> m{"host"} THEN RETURN Fail("too early", 425)
+    DIM name$ = LEFT$(FIELD$(body, "name"), 40)
+    IF name$ = "" THEN RETURN Fail("name required")
+    IF FIELD$(body, "consent") <> "TRUE" THEN RETURN Fail("consent required", 403)
+    IF LCASE$(name$) = "claude" THEN RETURN Fail("this name is taken", 409)
+    DIM meeting_id$ = Num$(m{"id"})
+    DIM present AS ARRAY = SQL.TABLE(gDb, "SELECT COUNT(*) FROM people WHERE meeting_id = " + meeting_id$ + " AND " + PresentSql$())
+    IF present[0, 0] >= MAX_PEOPLE THEN RETURN Fail("the meeting is full", 409)
+    DIM key$ = SECRET.TOKEN$()
+    SQL.EXEC(gDb, "INSERT INTO people (meeting_id, key_hash, name, consent_ms, seen_ms) VALUES (" + meeting_id$ + ", '" + CODEC.SHA256$(key$) + "', '" + ESC$(name$) + "', " + Num$(NowMs()) + ", " + Num$(NowMs()) + ")")
+    DIM person_id AS DOUBLE = LastId()
+    RETURN JDWEB.REPLY_JSON({ "id": person_id, "key": key$, "title": m{"title"}, "claude": m{"claude"}, "ice": IceServers(person_id) })
+ENDFUNC
+
+' The connection helpers for the browser; none on a local network. coturn
+' takes a name that carries its expiry time, signed with the shared secret.
+FUNC IceServers(person_id AS DOUBLE) AS ARRAY
+    DIM out AS ARRAY = []
+    DIM stun$ = CfgText$("stun", "")
+    IF stun$ <> "" THEN PUSH(out, { "urls": stun$ })
+    IF MAP.EXISTS(gCfg, "turn") ANDALSO gTurnSecret$ <> "" THEN
+        DIM user$ = Num$(NOW_EPOCH() + 21600) + ":" + Num$(person_id)
+        PUSH(out, { "urls": gCfg{"turn"}, "username": user$, "credential": HMACSHA1.BASE64$(gTurnSecret$, user$) })
+    ENDIF
+    RETURN out
+ENDFUNC
+
+' The participant a request belongs to; an empty map for a wrong key or an
+' ended meeting.
+FUNC PersonOf(request AS MAP) AS MAP
+    DIM blank AS MAP
+    DIM headers AS MAP = request{"headers"}
+    DIM key$ = FIELD$(headers, "x-meet-key")
+    IF key$ = "" THEN RETURN blank
+    RETURN FirstRow("SELECT p.id, p.name, p.meeting_id, m.claude FROM people p JOIN meetings m ON m.id = p.meeting_id WHERE m.ended_ms = 0 AND p.gone = 0 AND p.key_hash = '" + CODEC.SHA256$(key$) + "'")
+ENDFUNC
+
+FUNC Sync(request AS MAP) AS MAP
+    DIM me AS MAP = PersonOf(request)
+    IF NOT MAP.EXISTS(me, "id") THEN RETURN Fail("not in this meeting", 410)
+    DIM body AS MAP = BodyOf(request)
+    DIM my_id$ = Num$(me{"id"})
+    DIM meeting_id$ = Num$(me{"meeting_id"})
+    DIM state$ = "{}"
+    IF MAP.EXISTS(body, "state") THEN state$ = JSON.STRINGIFY$(body{"state"})
+    IF LEN(state$) > 300 ORELSE LEFT$(state$, 1) <> "{" THEN state$ = "{}"
+    DIM posts AS ARRAY = []
+    IF MAP.EXISTS(body, "send") ANDALSO TYPEOF(body{"send"}) = "ARRAY" THEN
+        DIM outgoing AS ARRAY = body{"send"}
+        DIM i AS INTEGER = 0
+        FOR i = 0 TO LEN(outgoing) - 1
+            IF LEN(posts) >= 50 THEN EXITFOR
+            IF TYPEOF(outgoing[i]) = "OBJECT" ANDALSO MAP.EXISTS(outgoing[i], "data") THEN
+                DIM item AS MAP = outgoing[i]
+                DIM payload$ = JSON.STRINGIFY$(item{"data"})
+                IF LEN(payload$) <= 40000 THEN PUSH(posts, "INSERT INTO signals (to_id, from_id, payload) SELECT id, " + my_id$ + ", '" + ESC$(payload$) + "' FROM people WHERE gone = 0 AND id = " + IdOf$(item, "to") + " AND meeting_id = " + meeting_id$ + " AND (SELECT COUNT(*) FROM signals s WHERE s.to_id = people.id) < 500")
+            ENDIF
+        NEXT i
+    ENDIF
+    DIM acked$ = IdOf$(body, "signal")
+    SQL.EXEC(gDb, "BEGIN")
+    SQL.EXEC(gDb, "UPDATE people SET seen_ms = " + Num$(NowMs()) + ", state = '" + ESC$(state$) + "' WHERE id = " + my_id$)
+    SQL.EXEC(gDb, "DELETE FROM signals WHERE to_id = " + my_id$ + " AND id <= " + acked$)
+    DIM p AS INTEGER = 0
+    FOR p = 0 TO LEN(posts) - 1
+        SQL.EXEC(gDb, posts[p])
+    NEXT p
+    SQL.EXEC(gDb, "COMMIT")
+    DIM out AS MAP
+    out{"now"} = NowMs()
+    out{"claude_online"} = (me{"claude"} = 1 ANDALSO WorkerOnline())
+    out{"people"} = SQL.QUERY(gDb, "SELECT id, name, state FROM people WHERE meeting_id = " + meeting_id$ + " AND " + PresentSql$() + " ORDER BY id")
+    out{"signals"} = SQL.QUERY(gDb, "SELECT id, from_id, payload FROM signals WHERE to_id = " + my_id$ + " ORDER BY id LIMIT 200")
+    out{"entries"} = SQL.QUERY(gDb, "SELECT id, person_id, name, kind, body, t0 FROM entries WHERE meeting_id = " + meeting_id$ + " AND id > " + IdOf$(body, "entry") + " ORDER BY id LIMIT 200")
+    DIM waiting AS ARRAY = SQL.TABLE(gDb, "SELECT COUNT(*) FROM asks WHERE done = 0 AND meeting_id = " + meeting_id$)
+    out{"thinking"} = (waiting[0, 0] > 0)
+    RETURN JDWEB.REPLY_JSON(out)
+ENDFUNC
+
+FUNC Leave(request AS MAP) AS MAP
+    DIM me AS MAP = PersonOf(request)
+    IF MAP.EXISTS(me, "id") THEN SQL.EXEC(gDb, "UPDATE people SET gone = 1 WHERE id = " + Num$(me{"id"}))
+    RETURN JDWEB.REPLY_JSON({ "ok": TRUE })
+ENDFUNC
+
+' Stores one line of the record and returns its id. A line that names Claude
+' becomes a question for the bridge.
+FUNC AddEntry(meeting_id$, person_id$, name$, kind$, text$, t0$, t1$) AS DOUBLE
+    SQL.EXEC(gDb, "INSERT INTO entries (meeting_id, person_id, name, kind, body, t0, t1) VALUES (" + meeting_id$ + ", " + person_id$ + ", '" + ESC$(name$) + "', '" + kind$ + "', '" + ESC$(text$) + "', " + t0$ + ", " + t1$ + ")")
+    DIM entry_id AS DOUBLE = LastId()
+    IF (kind$ = "say" ORELSE kind$ = "chat") ANDALSO INSTR(LCASE$(text$), "claude") >= 0 THEN
+        SQL.EXEC(gDb, "INSERT INTO asks (meeting_id, entry_id) SELECT id, " + Num$(entry_id) + " FROM meetings WHERE claude = 1 AND id = " + meeting_id$ + " AND (SELECT COUNT(*) FROM asks a WHERE a.meeting_id = meetings.id) < " + Num$(MAX_ASKS))
+    ENDIF
+    RETURN entry_id
+ENDFUNC
+
+FUNC Chat(request AS MAP) AS MAP
+    DIM me AS MAP = PersonOf(request)
+    IF NOT MAP.EXISTS(me, "id") THEN RETURN Fail("not in this meeting", 410)
+    DIM text$ = LEFT$(FIELD$(BodyOf(request), "text"), 4000)
+    IF text$ = "" THEN RETURN Fail("text required")
+    IF NOT TakeSpace(Num$(me{"meeting_id"}), LEN(text$) + 200) THEN RETURN Fail("the meeting is full", 507)
+    DIM now$ = Num$(NowMs())
+    RETURN JDWEB.REPLY_JSON({ "id": AddEntry(Num$(me{"meeting_id"}), Num$(me{"id"}), me{"name"}, "chat", text$, now$, now$) })
+ENDFUNC
+
+' A spoken phrase as a WAV file. "ago" and "ms" place it on the clock of the
+' server: how long ago it began and how long it lasts.
+FUNC Clip(request AS MAP) AS MAP
+    DIM me AS MAP = PersonOf(request)
+    IF NOT MAP.EXISTS(me, "id") THEN RETURN Fail("not in this meeting", 410)
+    IF me{"claude"} <> 1 THEN RETURN Fail("this meeting keeps no record", 403)
+    DIM wav$ = request{"body"}
+    IF LEN(wav$) > MAX_CLIP THEN RETURN Fail("clip too large", 413)
+    IF LEFT$(wav$, 4) <> "RIFF" THEN RETURN Fail("WAV expected", 415)
+    DIM params AS MAP = request{"params"}
+    DIM length_ms AS DOUBLE = MIN([60000, MAX([0, VAL(FIELD$(params, "ms"))])])
+    DIM t0 AS DOUBLE = NowMs() - MIN([60000, MAX([0, VAL(FIELD$(params, "ago"))])])
+    DIM meeting_id$ = Num$(me{"meeting_id"})
+    IF NOT TakeSpace(meeting_id$, LEN(wav$) + 200) THEN RETURN Fail("the meeting is full", 507)
+    SQL.EXEC(gDb, "INSERT INTO clips (meeting_id, person_id, t0, t1, done) VALUES (" + meeting_id$ + ", " + Num$(me{"id"}) + ", " + Num$(t0) + ", " + Num$(t0 + length_ms) + ", 2)")
+    DIM clip_id$ = Num$(LastId())
+    TXTWRITER PATH.JOIN$(MeetingDir$(meeting_id$), "clip" + clip_id$ + ".wav"), wav$
+    SQL.EXEC(gDb, "UPDATE clips SET done = 0 WHERE id = " + clip_id$)
+    RETURN JDWEB.REPLY_JSON({ "id": VAL(clip_id$) })
+ENDFUNC
+
+FUNC Shot(request AS MAP) AS MAP
+    DIM me AS MAP = PersonOf(request)
+    IF NOT MAP.EXISTS(me, "id") THEN RETURN Fail("not in this meeting", 410)
+    IF me{"claude"} <> 1 THEN RETURN Fail("this meeting keeps no record", 403)
+    DIM jpg$ = request{"body"}
+    IF LEN(jpg$) > MAX_SHOT THEN RETURN Fail("picture too large", 413)
+    IF CODEC.BASE64_ENCODE$(LEFT$(jpg$, 3)) <> "/9j/" THEN RETURN Fail("JPEG expected", 415)
+    DIM meeting_id$ = Num$(me{"meeting_id"})
+    IF NOT TakeSpace(meeting_id$, LEN(jpg$) + 200) THEN RETURN Fail("the meeting is full", 507)
+    DIM file$ = "shot" + Num$(NowMs()) + "-" + Num$(me{"id"}) + ".jpg"
+    TXTWRITER PATH.JOIN$(MeetingDir$(meeting_id$), file$), jpg$
+    DIM now$ = Num$(NowMs())
+    RETURN JDWEB.REPLY_JSON({ "id": AddEntry(meeting_id$, Num$(me{"id"}), me{"name"}, "shot", file$, now$, now$) })
+ENDFUNC
+
+' ---- the bridge of Claude ----
+
+FUNC WorkerOnline() AS BOOLEAN
+    RETURN NowMs() - gState{"worker_seen"} < 15000
+ENDFUNC
+
+FUNC IsWorker(request AS MAP) AS BOOLEAN
+    DIM headers AS MAP = request{"headers"}
+    IF NOT SECRET.EQUAL(FIELD$(headers, "x-worker-key"), gWorkerKey$) THEN RETURN FALSE
+    gState{"worker_seen"} = NowMs()
+    RETURN TRUE
+ENDFUNC
+
+FUNC WorkerNext(request AS MAP) AS MAP
+    IF NOT IsWorker(request) THEN RETURN Fail("worker key required", 401)
+    EndQuietly()
+    DIM out AS MAP
+    out{"clips"} = SQL.QUERY(gDb, "SELECT id, meeting_id, person_id, t0, t1 FROM clips WHERE done = 0 ORDER BY id LIMIT 10")
+    out{"asks"} = SQL.QUERY(gDb, "SELECT a.id, a.meeting_id, a.entry_id, m.title FROM asks a JOIN meetings m ON m.id = a.meeting_id WHERE a.done = 0 ORDER BY a.id LIMIT 5")
+    out{"ended"} = SQL.QUERY(gDb, "SELECT id, title, host, created_ms, ended_ms FROM meetings WHERE claude = 1 AND ended_ms > 0 AND archived = 0 AND NOT EXISTS (SELECT 1 FROM clips c WHERE c.meeting_id = meetings.id AND c.done = 0) ORDER BY id LIMIT 5")
+    RETURN JDWEB.REPLY_JSON(out)
+ENDFUNC
+
+FUNC WorkerText(request AS MAP) AS MAP
+    IF NOT IsWorker(request) THEN RETURN Fail("worker key required", 401)
+    DIM body AS MAP = BodyOf(request)
+    DIM clip_id$ = IdOf$(body, "clip")
+    DIM c AS MAP = FirstRow("SELECT c.meeting_id, c.person_id, c.t0, c.t1, p.name FROM clips c JOIN people p ON p.id = c.person_id WHERE c.done = 0 AND c.id = " + clip_id$)
+    IF NOT MAP.EXISTS(c, "name") THEN RETURN Fail("unknown clip", 404)
+    SQL.EXEC(gDb, "UPDATE clips SET done = 1 WHERE id = " + clip_id$)
+    DIM text$ = FIELD$(body, "text")
+    IF text$ <> "" THEN
+        DIM added AS DOUBLE = AddEntry(Num$(c{"meeting_id"}), Num$(c{"person_id"}), c{"name"}, "say", text$, Num$(c{"t0"}), Num$(c{"t1"}))
+    ENDIF
+    RETURN JDWEB.REPLY_JSON({ "ok": TRUE })
+ENDFUNC
+
+FUNC WorkerAnswer(request AS MAP) AS MAP
+    IF NOT IsWorker(request) THEN RETURN Fail("worker key required", 401)
+    DIM body AS MAP = BodyOf(request)
+    DIM meeting_id$ = IdOf$(body, "meeting")
+    SQL.EXEC(gDb, "UPDATE asks SET done = 1 WHERE meeting_id = " + meeting_id$ + " AND id <= " + IdOf$(body, "ask"))
+    DIM text$ = FIELD$(body, "text")
+    DIM now$ = Num$(NowMs())
+    IF text$ <> "" THEN
+        DIM added AS DOUBLE = AddEntry(meeting_id$, "0", "Claude", "claude", text$, now$, now$)
+    ENDIF
+    RETURN JDWEB.REPLY_JSON({ "ok": TRUE })
+ENDFUNC
+
+FUNC WorkerRecord(request AS MAP) AS MAP
+    IF NOT IsWorker(request) THEN RETURN Fail("worker key required", 401)
+    DIM meeting_id$ = Num$(VAL(JDWEB.PARAM$(request, "id")))
+    DIM out AS MAP
+    out{"meeting"} = FirstRow("SELECT id, title, host, created_ms, ended_ms FROM meetings WHERE id = " + meeting_id$)
+    out{"people"} = SQL.QUERY(gDb, "SELECT id, name, consent_ms FROM people WHERE meeting_id = " + meeting_id$ + " ORDER BY id")
+    out{"entries"} = SQL.QUERY(gDb, "SELECT id, person_id, name, kind, body, t0, t1 FROM entries WHERE meeting_id = " + meeting_id$ + " ORDER BY t0, id")
+    out{"clips"} = SQL.QUERY(gDb, "SELECT id, person_id, t0, t1 FROM clips WHERE meeting_id = " + meeting_id$ + " ORDER BY id")
+    RETURN JDWEB.REPLY_JSON(out)
+ENDFUNC
+
+FUNC WorkerFile(request AS MAP) AS MAP
+    IF NOT IsWorker(request) THEN RETURN Fail("worker key required", 401)
+    DIM file$ = JDWEB.PARAM$(request, "file")
+    IF NOT REGEX.MATCH("^(clip[0-9]+[.]wav|shot[0-9]+-[0-9]+[.]jpg)$", file$) THEN RETURN Fail("unknown file", 404)
+    DIM path$ = PATH.JOIN$(PATH.JOIN$(gData$, "m" + Num$(VAL(JDWEB.PARAM$(request, "id")))), file$)
+    IF NOT FILE.EXISTS(path$) THEN RETURN Fail("unknown file", 404)
+    RETURN JDWEB.REPLY(BINREADER$(path$), 200, "application/octet-stream")
+ENDFUNC
+
+FUNC WorkerArchived(request AS MAP) AS MAP
+    IF NOT IsWorker(request) THEN RETURN Fail("worker key required", 401)
+    DIM body AS MAP = BodyOf(request)
+    DIM meeting_id$ = IdOf$(body, "meeting")
+    DIM ended AS MAP = FirstRow("SELECT id FROM meetings WHERE ended_ms > 0 AND id = " + meeting_id$)
+    IF MAP.EXISTS(ended, "id") THEN
+        DIM minutes$ = LEFT$(FIELD$(body, "minutes"), 200000)
+        IF minutes$ <> "" THEN SQL.EXEC(gDb, "INSERT OR REPLACE INTO minutes (meeting_id, body, transcript, created_ms) VALUES (" + meeting_id$ + ", '" + ESC$(minutes$) + "', '" + ESC$(LEFT$(FIELD$(body, "transcript"), 2000000)) + "', " + Num$(NowMs()) + ")")
+        Purge(meeting_id$)
+    ENDIF
+    RETURN JDWEB.REPLY_JSON({ "ok": TRUE })
+ENDFUNC
+
+FUNC Broken(request AS MAP) AS MAP
+    PRINT "error: " + JDWEB.ERROR_MESSAGE$()
+    RETURN Fail("server error", 500)
+ENDFUNC
+
+' ---- routes ----
+
+JDWEB.ON_ERROR(Broken@)
+
+JDWEB.GET("/", ShowHome@)
+JDWEB.GET("/m/:token", ShowCall@)
+JDWEB.POST("/api/login", Login@)
+JDWEB.POST("/api/logout", Logout@)
+JDWEB.GET("/api/meetings", ListMeetings@)
+JDWEB.POST("/api/meetings", CreateMeeting@)
+JDWEB.POST("/api/meetings/end", EndMeeting@)
+JDWEB.POST("/api/hosts", InviteHost@)
+JDWEB.POST("/api/hosts/remove", RemoveHost@)
+JDWEB.GET("/api/meeting/:token", MeetingInfo@)
+JDWEB.POST("/api/join", JoinMeeting@)
+JDWEB.POST("/api/sync", Sync@)
+JDWEB.POST("/api/leave", Leave@)
+JDWEB.POST("/api/chat", Chat@)
+JDWEB.POST("/api/clip", Clip@)
+JDWEB.POST("/api/shot", Shot@)
+JDWEB.GET("/worker/next", WorkerNext@)
+JDWEB.POST("/worker/text", WorkerText@)
+JDWEB.POST("/worker/answer", WorkerAnswer@)
+JDWEB.POST("/worker/archived", WorkerArchived@)
+JDWEB.GET("/worker/record/:id", WorkerRecord@)
+JDWEB.GET("/worker/file/:id/:file", WorkerFile@)
+JDWEB.ASSETS("/static", gStatic$)
+IF CfgText$("test_pages", "") <> "" THEN JDWEB.ASSETS("/test", CfgText$("test_pages", ""))
+JDWEB.AFTER(Secured@)
+
+DIM gPort AS DOUBLE = VAL(CfgText$("port", "8130"))
+PRINT "jdMeet on http://127.0.0.1:" + STR$(gPort)
+JDWEB.SERVE(gPort)
+SQL.CLOSE(gDb)

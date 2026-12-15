@@ -1,0 +1,6 @@
+{
+  "port": 8130,
+  "data": "data",
+  "secure": false,
+  "stun": ""
+}

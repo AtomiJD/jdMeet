@@ -1,0 +1,21 @@
+' Makes a host account, or gives an existing one a new password and signs it
+' out everywhere. The first line of the input file is the name, the second
+' the password hash of SECRET.HASH$, so the password itself stays at home.
+'
+'   jdBasic add_host.jdb <meet.db> <input file>
+IMPORT JDWEB
+DIM gArgs AS ARRAY = OS.ARGS()
+DIM gRows AS ARRAY = SPLIT(REPLACE$(TXTREADER$(gArgs[2]), CHR$(13), ""), CHR$(10))
+DIM gName$ = REPLACE$(TRIM$(gRows[0]), "'", "''")
+DIM gHash$ = REPLACE$(TRIM$(gRows[1]), "'", "''")
+IF gName$ = "" ORELSE LEN(gHash$) < 40 THEN
+    PRINT "name or hash missing"
+    END 1
+ENDIF
+DIM gDb AS DOUBLE = SQL.OPEN(gArgs[1])
+JDWEB.AUTH_INIT(gDb)
+SQL.EXEC(gDb, "INSERT OR IGNORE INTO users (name) VALUES ('" + gName$ + "')")
+DIM gDone AS DOUBLE = SQL.EXEC(gDb, "UPDATE users SET salt = '', pass_hash = '" + gHash$ + "' WHERE name = '" + gName$ + "'")
+SQL.EXEC(gDb, "DELETE FROM sessions WHERE username = '" + gName$ + "'")
+PRINT "hosts changed: "; gDone
+SQL.CLOSE(gDb)

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jdMeet</title><link rel="manifest" href="/static/manifest.json"><link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/style.css"></head><body>
+<main id="login" class="login" hidden><h1>jdMeet</h1><p>Anmelden, um Calls anzulegen.</p>
+<form><label for="name">Name</label><input id="name" name="name" autocomplete="username" required>
+<label for="password">Passwort</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+<p class="error" role="alert"></p><button class="main">Anmelden</button></form></main>
+<main id="welcome" class="login" hidden><h1>Willkommen bei jdMeet</h1><p>Wähle ein Passwort. Damit legst du eigene Videocalls an.</p>
+<form><label for="newname">Name</label><input id="newname" name="name" autocomplete="username" readonly>
+<label for="pw1">Neues Passwort, mindestens 12 Zeichen</label><input id="pw1" name="password" type="password" minlength="12" maxlength="200" autocomplete="new-password" required>
+<label for="pw2">Passwort wiederholen</label><input id="pw2" name="again" type="password" autocomplete="new-password" required>
+<p class="error" role="alert"></p><button class="main">Speichern und anmelden</button></form></main>
+<main id="home" hidden><header><h1>jdMeet</h1><span id="bridge" class="note"></span><span class="spacer"></span><span id="whoami" class="note"></span><button id="logout">Abmelden</button></header>
+<form id="create" class="add"><input name="title" placeholder="Thema des Calls" aria-label="Thema des Calls" maxlength="120" required>
+<label class="row date">Termin <input name="date" type="datetime-local" aria-describedby="datenote"></label>
+<label class="row"><input type="checkbox" name="claude" checked>Claude nimmt teil und führt das Protokoll</label><button class="main">Call anlegen</button><button id="keepdate" type="button" hidden>Abbrechen</button>
+<span id="datenote" class="note">Ohne Termin ist der Call sofort offen.</span></form>
+<p class="error" role="alert"></p><section id="list"></section>
+<section id="hosts" hidden><h2>Gastgeber</h2><p class="note">Gastgeber legen eigene Calls an. Du schickst ihnen einen Link, damit wählen sie ihr Passwort selbst.</p>
+<form class="row"><input name="name" placeholder="Name" aria-label="Name des neuen Gastgebers" maxlength="40" required><button class="main">Einladen</button></form>
+<p class="error" role="alert"></p><div id="hostlink"></div><div id="hostlist"></div></section></main>
+<dialog id="minutes"><pre tabindex="0"></pre><div class="row"><button id="save" class="cyan">Protokoll laden</button><button id="savetext">Transkript laden</button><button id="close">Schließen</button></div></dialog>
+<script src="/static/invite.js"></script><script src="/static/home.js"></script></body></html>

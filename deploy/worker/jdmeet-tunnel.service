@@ -1,0 +1,12 @@
+[Unit]
+Description=jdMeet: tunnel to the meeting server
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/ssh -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -i %h/.ssh/jdmeet_tunnel -L 127.0.0.1:18130:127.0.0.1:8130 meettunnel@203.0.113.10
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,43 @@
+' Runs everything on one machine, for trying out: the server on
+' http://127.0.0.1:8130, whisper and the bridge, until Ctrl+C.
+'
+'   JDBASIC_PATH=<jdBasic>/lib jdBasic <full path>/start.jdb
+'
+' Environment: WHISPER_SERVER, the whisper-server program of whisper.cpp,
+' WHISPER_MODEL, its model, and WHISPER_VAD, the silero VAD model.
+DIM gArgs AS ARRAY = OS.ARGS()
+DIM gDir$ = PATH.DIRNAME$(gArgs[0])
+IF gDir$ = "" THEN gDir$ = "."
+DIM gServer$ = "" + GETENV$("WHISPER_SERVER")
+DIM gModel$ = "" + GETENV$("WHISPER_MODEL")
+DIM gVad$ = "" + GETENV$("WHISPER_VAD")
+IF gServer$ = "" ORELSE gModel$ = "" ORELSE gVad$ = "" THEN
+    PRINT "Set WHISPER_SERVER, WHISPER_MODEL and WHISPER_VAD."
+    END 1
+ENDIF
+DIM gKeyFile$ = PATH.JOIN$(gDir$, "data/worker.key")
+MKDIR PATH.JOIN$(gDir$, "data")
+IF NOT FILE.EXISTS(gKeyFile$) THEN TXTWRITER gKeyFile$, CODEC.SHA256$(CODEC.RANDOMBYTES$(32))
+SETENV "MEET_WORKER_KEY", TRIM$(TXTREADER$(gKeyFile$))
+
+' Every part by name: its program, its arguments and the running process.
+DIM gParts AS ARRAY = []
+SUB Part(name$, program$, part_args AS ARRAY)
+    PUSH(gParts, { "name": name$, "program": program$, "args": part_args, "pid": OS.SPAWN(program$, part_args) })
+ENDSUB
+
+Part("whisper", gServer$, ["-m", gModel$, "--host", "127.0.0.1", "--port", "8178", "-l", "de", "-sns", "--vad", "-vm", gVad$])
+Part("server", OS.SELF$(), [PATH.JOIN$(gDir$, "meet.jdb")])
+SLEEP 3000
+Part("bridge", OS.SELF$(), [PATH.JOIN$(gDir$, "bridge.jdb"), PATH.JOIN$(gDir$, "bridge.json")])
+PRINT "Open http://127.0.0.1:8130"
+DIM i AS INTEGER = 0
+DO
+    SLEEP 3000
+    FOR i = 0 TO LEN(gParts) - 1
+        IF NOT OS.ALIVE(gParts[i]{"pid"}) THEN
+            PRINT gParts[i]{"name"} + " has ended and is started again"
+            gParts[i]{"pid"} = OS.SPAWN(gParts[i]{"program"}, gParts[i]{"args"})
+        ENDIF
+    NEXT i
+LOOP

@@ -1,0 +1,7 @@
+{
+  "port": 8130,
+  "data": "/var/lib/jdmeet",
+  "secure": true,
+  "stun": "stun:meet.example.org:3478",
+  "turn": ["turn:meet.example.org:3478?transport=udp", "turn:meet.example.org:3478?transport=tcp"]
+}

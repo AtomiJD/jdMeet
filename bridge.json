@@ -1,0 +1,9 @@
+{
+  "server": "http://127.0.0.1:8130",
+  "whisper": "http://127.0.0.1:8178/inference",
+  "language": "de",
+  "claude": "claude",
+  "model": "sonnet",
+  "minutes_model": "opus",
+  "archive": "archive"
+}

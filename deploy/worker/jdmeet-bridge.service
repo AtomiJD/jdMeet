@@ -1,0 +1,18 @@
+[Unit]
+Description=jdMeet: Claude in the calls
+Wants=jdmeet-whisper.service jdmeet-tunnel.service
+After=jdmeet-whisper.service jdmeet-tunnel.service
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/jdmeet/app
+EnvironmentFile=%h/jdmeet/worker.env
+Environment=JDBASIC_PATH=%h/jdmeet/lib
+ExecStart=%h/jdmeet/jdbasic %h/jdmeet/app/bridge.jdb %h/jdmeet/app/bridge.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,10 @@
+{
+  "server": "http://127.0.0.1:18130",
+  "whisper": "http://127.0.0.1:8178/inference",
+  "language": "de",
+  "claude": "@HOME@/jdmeet/claude/node_modules/.bin/claude",
+  "model": "sonnet",
+  "minutes_model": "opus",
+  "keep": ["Host"],
+  "archive": "@HOME@/jdmeet/archive"
+}

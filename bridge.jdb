@@ -1,0 +1,249 @@
+' jdMeet bridge - connects Claude to the meetings. It turns speech clips into
+' text with a local whisper server, answers when Claude is addressed, and
+' writes an archive folder for every meeting that has ended.
+'
+' Guests supply what Claude reads here, so the Claude process is started
+' without tools, MCP servers or user settings.
+'
+'   JDBASIC_PATH=<jdBasic>/lib jdBasic bridge.jdb [config.json] [--once]
+'
+' Environment: MEET_WORKER_KEY, the same key the server has.
+IMPORT REQ
+
+DIM gArgs AS ARRAY = OS.ARGS()
+DIM gAppDir$ = PATH.DIRNAME$(gArgs[0])
+DIM gCfgPath$ = PATH.JOIN$(gAppDir$, "bridge.json")
+IF LEN(gArgs) > 1 THEN gCfgPath$ = gArgs[1]
+DIM gOnce AS BOOLEAN = (gArgs[LEN(gArgs) - 1] = "--once")
+DIM gCfg AS MAP = JSON.PARSE(TXTREADER$(gCfgPath$))
+DIM gArchive$ = gCfg{"archive"}
+DIM gWork$ = PATH.JOIN$(gArchive$, "work")
+DIM gMeet AS MAP = REQ.NEW(gCfg{"server"})
+DIM gWhisper AS MAP = REQ.NEW(gCfg{"whisper"})
+DIM LF$ = CHR$(10)
+DIM Q$ = CHR$(34)
+
+MKDIR gWork$
+REQ.HEADER(gMeet, "X-Worker-Key", "" + GETENV$("MEET_WORKER_KEY"))
+REQ.TIMEOUT(gMeet, 30)
+REQ.TIMEOUT(gWhisper, 120)
+
+SUB Note(text$)
+    PRINT DATE$() + " " + TIME$() + "  " + text$
+ENDSUB
+
+FUNC Num$(n AS DOUBLE)
+    RETURN STR$(CLNG(n))
+ENDFUNC
+
+FUNC Fetch(path$) AS MAP
+    DIM r AS MAP = REQ.GET(gMeet, path$)
+    IF r{"status"} <> 200 THEN THROW "GET " + path$ + ": " + r{"status"}
+    RETURN JSON.PARSE(r{"body"})
+ENDFUNC
+
+FUNC FetchFile$(meeting_id$, file$)
+    DIM r AS MAP = REQ.GET(gMeet, "/worker/file/" + meeting_id$ + "/" + file$)
+    IF r{"status"} <> 200 THEN THROW "file " + file$ + ": " + r{"status"}
+    RETURN r{"body"}
+ENDFUNC
+
+SUB Send(path$, body AS MAP)
+    DIM r AS MAP = REQ.POST(gMeet, path$, JSON.STRINGIFY$(body))
+    IF r{"status"} <> 200 THEN THROW "POST " + path$ + ": " + r{"status"}
+ENDSUB
+
+' ---- speech to text ----
+
+FUNC Transcribe$(wav$)
+    DIM fields AS MAP = { "response_format": "json", "temperature": "0", "language": gCfg{"language"}, "prompt": "Ein Videocall mit Claude. Claude, was meinst du?" }
+    DIM files AS MAP
+    files{"file"} = { "filename": "clip.wav", "content": wav$, "type": "audio/wav" }
+    DIM r AS MAP = REQ.UPLOAD(gWhisper, "", fields, files)
+    IF r{"status"} = 0 THEN THROW "whisper is away"
+    ' A clip whisper refuses is not speech; it stays in the archive as sound.
+    IF r{"status"} <> 200 THEN RETURN ""
+    DIM answer AS MAP = JSON.PARSE(r{"body"})
+    ' A segment that begins a new word begins with a space.
+    RETURN TRIM$(REPLACE$("" + answer{"text"}, LF$, ""))
+ENDFUNC
+
+SUB HandleClip(c AS MAP)
+    DIM text$ = Transcribe$(FetchFile$(Num$(c{"meeting_id"}), "clip" + Num$(c{"id"}) + ".wav"))
+    Send("/worker/text", { "clip": c{"id"}, "text": text$ })
+ENDSUB
+
+' ---- Claude ----
+
+' The text Claude answers to a prompt and an optional JPEG.
+FUNC AskClaude$(model$, system_file$, prompt$, jpg$ = "")
+    DIM parts AS ARRAY = []
+    IF jpg$ <> "" THEN PUSH(parts, { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": CODEC.BASE64_ENCODE$(jpg$) } })
+    PUSH(parts, { "type": "text", "text": prompt$ })
+    DIM turn AS MAP = { "type": "user", "message": { "role": "user", "content": parts } }
+    DIM in$ = PATH.JOIN$(gWork$, "ask.jsonl")
+    TXTWRITER in$, JSON.STRINGIFY$(turn) + LF$
+    DIM cmd$ = gCfg{"claude"} + " -p --tools " + Q$ + Q$ + " --strict-mcp-config --safe-mode --no-session-persistence" + _
+        " --input-format stream-json --output-format stream-json --verbose --model " + model$ + _
+        " --system-prompt-file " + Q$ + PATH.JOIN$(gAppDir$, system_file$) + Q$ + " < " + Q$ + in$ + Q$
+    DIM run AS MAP = OS.EXEC(cmd$)
+    KILL in$
+    DIM rows AS ARRAY = SPLIT(run{"output"}, LF$)
+    DIM i AS INTEGER = 0
+    FOR i = LEN(rows) - 1 TO 0 STEP -1
+        DIM row$ = TRIM$(rows[i])
+        IF LEFT$(row$, 1) = "{" ANDALSO INSTR(row$, Q$ + "type" + Q$ + ":" + Q$ + "result" + Q$) >= 0 THEN
+            DIM answer AS MAP = JSON.PARSE(row$)
+            IF answer{"is_error"} = TRUE THEN THROW "claude: " + answer{"result"}
+            RETURN TRIM$("" + answer{"result"})
+        ENDIF
+    NEXT i
+    THROW "claude gave no result, exit code " + run{"exit_code"}
+ENDFUNC
+
+FUNC Clock$(ms AS DOUBLE, start AS DOUBLE)
+    DIM secs AS DOUBLE = MAX([0, INT((ms - start) / 1000)])
+    RETURN RIGHT$("0" + STR$(INT(secs / 3600)), 2) + ":" + RIGHT$("0" + STR$(INT(secs / 60) MOD 60), 2) + ":" + RIGHT$("0" + STR$(secs MOD 60), 2)
+ENDFUNC
+
+' The record as lines of "[time since start] name: text"; lines from
+' mark_from on, by entry id, start with >>.
+FUNC Transcript$(record AS MAP, mark_from AS DOUBLE)
+    DIM out AS ARRAY = []
+    DIM entries AS ARRAY = record{"entries"}
+    DIM start AS DOUBLE = record{"meeting"}{"created_ms"}
+    IF LEN(entries) > 0 THEN start = entries[0]{"t0"}
+    DIM i AS INTEGER = 0
+    FOR i = 0 TO LEN(entries) - 1
+        DIM e AS MAP = entries[i]
+        DIM text$ = e{"body"}
+        IF e{"kind"} = "shot" THEN text$ = "(shared screen: " + text$ + ")"
+        IF e{"kind"} = "chat" THEN text$ = "(chat) " + text$
+        DIM mark$ = ""
+        IF e{"id"} >= mark_from ANDALSO e{"kind"} <> "shot" THEN mark$ = ">> "
+        PUSH(out, mark$ + "[" + Clock$(e{"t0"}, start) + "] " + e{"name"} + ": " + text$)
+    NEXT i
+    RETURN JOIN(out, LF$)
+ENDFUNC
+
+FUNC LatestShot$(record AS MAP)
+    DIM entries AS ARRAY = record{"entries"}
+    DIM i AS INTEGER = 0
+    FOR i = LEN(entries) - 1 TO 0 STEP -1
+        IF entries[i]{"kind"} = "shot" THEN RETURN entries[i]{"body"}
+    NEXT i
+    RETURN ""
+ENDFUNC
+
+SUB HandleAsk(ask AS MAP, last_ask AS DOUBLE)
+    DIM meeting_id$ = Num$(ask{"meeting_id"})
+    DIM record AS MAP = Fetch("/worker/record/" + meeting_id$)
+    DIM text$ = Transcript$(record, ask{"entry_id"})
+    IF LEN(text$) > 60000 THEN text$ = RIGHT$(text$, 60000)
+    DIM shot$ = LatestShot$(record)
+    DIM jpg$ = ""
+    IF shot$ <> "" THEN jpg$ = FetchFile$(meeting_id$, shot$)
+    DIM answer$ = AskClaude$(gCfg{"model"}, "prompt_live.txt", "Call: " + ask{"title"} + LF$ + LF$ + text$, jpg$)
+    IF LEFT$(answer$, 6) = "SILENT" THEN answer$ = ""
+    Send("/worker/answer", { "meeting": ask{"meeting_id"}, "ask": last_ask, "text": answer$ })
+ENDSUB
+
+' ---- archive ----
+
+' Whether the record of this host stays on this machine: every host without a
+' "keep" list in the config, else the hosts in it.
+FUNC Kept(host$) AS BOOLEAN
+    IF NOT MAP.EXISTS(gCfg, "keep") THEN RETURN TRUE
+    DIM names AS ARRAY = gCfg{"keep"}
+    DIM i AS INTEGER = 0
+    FOR i = 0 TO LEN(names) - 1
+        IF names[i] = host$ THEN RETURN TRUE
+    NEXT i
+    RETURN FALSE
+ENDFUNC
+
+' Writes the minutes, sends them with the transcript to the host and, for
+' the hosts in "keep", stores the whole record as a folder.
+SUB Archive(m AS MAP)
+    DIM id$ = Num$(m{"id"})
+    DIM record AS MAP = Fetch("/worker/record/" + id$)
+    DIM entries AS ARRAY = record{"entries"}
+    DIM text$ = Transcript$(record, 1000000000000)
+    DIM page$ = "# " + m{"title"} + LF$ + LF$ + REPLACE$(text$, LF$, LF$ + LF$) + LF$
+    DIM minutes$ = ""
+    IF LEN(entries) > 0 THEN minutes$ = AskClaude$(gCfg{"minutes_model"}, "prompt_minutes.txt", "Call: " + m{"title"} + LF$ + LF$ + text$)
+    DIM place$ = "nothing kept here"
+    IF Kept(m{"host"}) THEN place$ = Store$(id$, record, page$, minutes$)
+    Send("/worker/archived", { "meeting": m{"id"}, "minutes": minutes$, "transcript": page$ })
+    Note("archived call " + id$ + ": " + place$)
+ENDSUB
+
+FUNC Store$(id$, record AS MAP, page$, minutes$)
+    DIM folder$ = PATH.JOIN$(gArchive$, "call-" + RIGHT$("0000" + id$, 4))
+    MKDIR folder$
+    TXTWRITER PATH.JOIN$(folder$, "record.json"), JSON.STRINGIFY$(record)
+    TXTWRITER PATH.JOIN$(folder$, "transcript.md"), page$
+    DIM i AS INTEGER = 0
+    DIM clips AS ARRAY = record{"clips"}
+    FOR i = 0 TO LEN(clips) - 1
+        DIM wav$ = "clip" + Num$(clips[i]{"id"}) + ".wav"
+        TXTWRITER PATH.JOIN$(folder$, wav$), FetchFile$(id$, wav$)
+    NEXT i
+    DIM entries AS ARRAY = record{"entries"}
+    FOR i = 0 TO LEN(entries) - 1
+        IF entries[i]{"kind"} = "shot" THEN TXTWRITER PATH.JOIN$(folder$, entries[i]{"body"}), FetchFile$(id$, entries[i]{"body"})
+    NEXT i
+    IF minutes$ <> "" THEN TXTWRITER PATH.JOIN$(folder$, "minutes.md"), minutes$ + LF$
+    RETURN folder$
+ENDFUNC
+
+' ---- loop ----
+
+' One round of waiting work; TRUE when there was any.
+FUNC WorkRound() AS BOOLEAN
+    DIM todo AS MAP = Fetch("/worker/next")
+    DIM clips AS ARRAY = todo{"clips"}
+    DIM asks AS ARRAY = todo{"asks"}
+    DIM ended AS ARRAY = todo{"ended"}
+    DIM i AS INTEGER = 0
+    ' Clips wait on the server while whisper is away; questions go on.
+    DIM heard AS BOOLEAN = TRUE
+    TRY
+        FOR i = 0 TO LEN(clips) - 1
+            HandleClip(clips[i])
+        NEXT i
+    CATCH
+        heard = FALSE
+        Note("speech waits: " + ERRMSG$)
+    ENDTRY
+    IF (LEN(clips) = 0 ORELSE NOT heard) ANDALSO LEN(asks) > 0 THEN
+        DIM first AS MAP = asks[0]
+        DIM last_ask AS DOUBLE = first{"id"}
+        FOR i = 1 TO LEN(asks) - 1
+            IF asks[i]{"meeting_id"} = first{"meeting_id"} THEN last_ask = asks[i]{"id"}
+        NEXT i
+        TRY
+            HandleAsk(first, last_ask)
+        CATCH
+            Note("no answer: " + ERRMSG$)
+            Send("/worker/answer", { "meeting": first{"meeting_id"}, "ask": last_ask, "text": "Ich konnte gerade nicht antworten. Bitte frag mich noch einmal." })
+        ENDTRY
+    ELSEIF (LEN(clips) = 0 ORELSE NOT heard) ANDALSO LEN(ended) > 0 THEN
+        Archive(ended[0])
+    ENDIF
+    RETURN (heard ANDALSO LEN(clips) > 0) ORELSE LEN(asks) + LEN(ended) > 0
+ENDFUNC
+
+Note("bridge for " + gCfg{"server"})
+DIM gBusy AS BOOLEAN = TRUE
+DO
+    TRY
+        gBusy = WorkRound()
+        IF NOT gBusy ANDALSO gOnce THEN END 0
+        IF NOT gBusy THEN SLEEP 700
+    CATCH
+        Note("failed: " + ERRMSG$)
+        IF gOnce THEN END 1
+        SLEEP 5000
+    ENDTRY
+LOOP

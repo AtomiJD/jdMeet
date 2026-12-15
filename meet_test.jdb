@@ -1,0 +1,225 @@
+' jdMeet driven over HTTP: the server runs as its own process on a fresh
+' database while a host, two guests and the bridge use it.
+'
+'   JDBASIC_PATH=<jdBasic>/lib jdBasic meet_test.jdb
+IMPORT TESTKIT, JDWEB, SECRET, HMACSHA1
+
+DIM PORT AS INTEGER = 18530
+DIM KEY$ = "test-worker-key-0123456789"
+DIM gArgs AS ARRAY = OS.ARGS()
+DIM gDir$ = PATH.DIRNAME$(gArgs[0])
+DIM gRun$ = PATH.JOIN$(PATH.JOIN$(gDir$, "tmp"), "test-" + STR$(CLNG(NOW_EPOCH())))
+MKDIR gRun$
+DIM gCfgFile$ = PATH.JOIN$(gRun$, "meet.json")
+TXTWRITER gCfgFile$, JSON.STRINGIFY$({ "port": PORT, "data": PATH.JOIN$(gRun$, "data"), "secure": TRUE, "turn": ["turn:127.0.0.1:3478"] })
+SETENV "MEET_WORKER_KEY", KEY$
+SETENV "MEET_TURN_SECRET", "turn-secret"
+MKDIR PATH.JOIN$(gRun$, "data")
+TXTWRITER PATH.JOIN$(gRun$, "host.txt"), "Host" + CHR$(10) + SECRET.HASH$("pw-host")
+DIM gMade AS MAP = OS.EXEC(OS.SELF$(), [PATH.JOIN$(gDir$, "add_host.jdb"), PATH.JOIN$(PATH.JOIN$(gRun$, "data"), "meet.db"), PATH.JOIN$(gRun$, "host.txt")])
+DIM gPid AS DOUBLE = OS.SPAWN(OS.SELF$(), [PATH.JOIN$(gDir$, "meet.jdb"), gCfgFile$])
+
+FUNC Ask(method$, path$, headers AS MAP, body$ = "") AS MAP
+    RETURN JDWEB.FETCH(PORT, method$, path$, body$, headers)
+ENDFUNC
+
+FUNC Data(r AS MAP) AS MAP
+    RETURN JSON.PARSE(r{"body"})
+ENDFUNC
+
+FUNC ServerUp() AS BOOLEAN
+    DIM tries AS INTEGER = 0
+    FOR tries = 1 TO 60
+        TRY
+            DIM nobody AS MAP
+            DIM r AS MAP = Ask("GET", "/", nobody)
+            RETURN r{"status"} = 200
+        CATCH
+            SLEEP 100
+        ENDTRY
+    NEXT tries
+    RETURN FALSE
+ENDFUNC
+
+SUB Checks()
+    DIM nobody AS MAP
+    DIM r AS MAP
+    TESTKIT.SUITE("hosts")
+    r = Ask("GET", "/api/meetings", nobody)
+    TESTKIT.EQ(r{"status"}, 401, "the list needs a sign-in")
+    r = Ask("POST", "/api/login", nobody, JSON.STRINGIFY$({ "name": "Host", "password": "pw-host" }))
+    DIM host AS MAP = { "Cookie": "jdwsession=" + JDWEB.COOKIE_OF$(r, "jdwsession") }
+    r = Ask("POST", "/api/meetings", host, JSON.STRINGIFY$({ "title": "Test's call", "claude": TRUE }))
+    TESTKIT.EQ(r{"status"}, 200, "a host creates a meeting")
+    DIM token$ = Data(r){"token"}
+    DIM meeting_id AS DOUBLE = Data(r){"id"}
+
+    TESTKIT.SUITE("joining")
+    r = Ask("POST", "/api/join", nobody, JSON.STRINGIFY$({ "token": token$, "name": "Anna" }))
+    TESTKIT.EQ(r{"status"}, 403, "no consent, no entry")
+    r = Ask("POST", "/api/join", nobody, JSON.STRINGIFY$({ "token": "wrong", "name": "Anna", "consent": TRUE }))
+    TESTKIT.EQ(r{"status"}, 404, "an unknown link is refused")
+    r = Ask("POST", "/api/join", nobody, JSON.STRINGIFY$({ "token": token$, "name": "Claude", "consent": TRUE }))
+    TESTKIT.EQ(r{"status"}, 409, "nobody joins as Claude")
+    DIM a AS MAP = Data(Ask("POST", "/api/join", nobody, JSON.STRINGIFY$({ "token": token$, "name": "Anna", "consent": TRUE })))
+    DIM b AS MAP = Data(Ask("POST", "/api/join", nobody, JSON.STRINGIFY$({ "token": token$, "name": "Bob", "consent": TRUE })))
+    DIM anna AS MAP = { "X-Meet-Key": a{"key"} }
+    DIM bob AS MAP = { "X-Meet-Key": b{"key"} }
+
+    TESTKIT.SUITE("signals")
+    DIM offer AS MAP = { "signal": 0, "entry": 0, "send": [{ "to": a{"id"}, "data": { "note": "it's an offer" } }] }
+    DIM s AS MAP = Data(Ask("POST", "/api/sync", bob, JSON.STRINGIFY$(offer)))
+    TESTKIT.EQ(LEN(s{"people"}), 2, "both are present")
+    s = Data(Ask("POST", "/api/sync", anna, JSON.STRINGIFY$({ "signal": 0, "entry": 0 })))
+    TESTKIT.EQ(LEN(s{"signals"}), 1, "the signal arrives")
+    DIM seen AS DOUBLE = s{"signals"}[0]{"id"}
+    s = Data(Ask("POST", "/api/sync", anna, JSON.STRINGIFY$({ "signal": seen, "entry": 0 })))
+    TESTKIT.EQ(LEN(s{"signals"}), 0, "an acknowledged signal is gone")
+    TESTKIT.ISFALSE(s{"claude_online"}, "Claude is away without the bridge")
+
+    TESTKIT.SUITE("speech and answers")
+    DIM worker AS MAP = { "X-Worker-Key": KEY$ }
+    TESTKIT.EQ(Ask("GET", "/worker/next", anna){"status"}, 401, "guests cannot reach the bridge routes")
+    DIM wav$ = "RIFF" + CODEC.RANDOMBYTES$(5000)
+    DIM clip_headers AS MAP = { "X-Meet-Key": a{"key"}, "Content-Type": "audio/wav" }
+    r = Ask("POST", "/api/clip?ago=2000&ms=1500", clip_headers, wav$)
+    TESTKIT.EQ(r{"status"}, 200, "a clip is taken")
+    DIM todo AS MAP = Data(Ask("GET", "/worker/next", worker))
+    TESTKIT.EQ(LEN(todo{"clips"}), 1, "the bridge sees the clip")
+    DIM clip_id AS DOUBLE = todo{"clips"}[0]{"id"}
+    r = Ask("GET", "/worker/file/" + STR$(meeting_id) + "/clip" + STR$(clip_id) + ".wav", worker)
+    TESTKIT.EQ(CODEC.SHA256$(r{"body"}), CODEC.SHA256$(wav$), "the clip comes back byte for byte")
+    r = Ask("GET", "/worker/file/" + STR$(meeting_id) + "/meet.db", worker)
+    TESTKIT.EQ(r{"status"}, 404, "only clips and pictures are served")
+    r = Ask("POST", "/worker/text", worker, JSON.STRINGIFY$({ "clip": clip_id, "text": "Claude, hörst du mich?" }))
+    todo = Data(Ask("GET", "/worker/next", worker))
+    TESTKIT.EQ(LEN(todo{"asks"}), 1, "being named is a question")
+    r = Ask("POST", "/worker/answer", worker, JSON.STRINGIFY$({ "meeting": meeting_id, "ask": todo{"asks"}[0]{"id"}, "text": "Ja." }))
+    s = Data(Ask("POST", "/api/sync", bob, JSON.STRINGIFY$({ "signal": 0, "entry": 0 })))
+    TESTKIT.EQ(LEN(s{"entries"}), 2, "everyone gets question and answer")
+    TESTKIT.EQ(s{"entries"}[0]{"body"}, "Claude, hörst du mich?", "umlauts survive")
+    TESTKIT.EQ(s{"entries"}[1]{"kind"}, "claude", "the answer is Claude's")
+    TESTKIT.ISTRUE(s{"claude_online"}, "Claude is present with the bridge")
+
+    TESTKIT.SUITE("the end")
+    r = Ask("POST", "/api/meetings/end", nobody, JSON.STRINGIFY$({ "token": token$ }))
+    TESTKIT.EQ(r{"status"}, 401, "a guest cannot end the meeting")
+    r = Ask("POST", "/api/meetings/end", host, JSON.STRINGIFY$({ "token": token$ }))
+    r = Ask("POST", "/api/sync", anna, "{}")
+    TESTKIT.EQ(r{"status"}, 410, "an ended meeting lets nobody stay")
+    todo = Data(Ask("GET", "/worker/next", worker))
+    TESTKIT.EQ(LEN(todo{"ended"}), 1, "the bridge may archive it")
+
+    TESTKIT.SUITE("a meeting without Claude")
+    token$ = Data(Ask("POST", "/api/meetings", host, JSON.STRINGIFY$({ "title": "Private", "claude": FALSE }))){"token"}
+    a = Data(Ask("POST", "/api/join", nobody, JSON.STRINGIFY$({ "token": token$, "name": "Anna", "consent": TRUE })))
+    clip_headers{"X-Meet-Key"} = a{"key"}
+    r = Ask("POST", "/api/clip?ago=1&ms=1", clip_headers, wav$)
+    TESTKIT.EQ(r{"status"}, 403, "no speech is kept")
+
+    TESTKIT.SUITE("a call with a date")
+    DIM now AS DOUBLE = INT(NOW_EPOCH() * 1000)
+    r = Ask("POST", "/api/meetings", host, JSON.STRINGIFY$({ "title": "Past", "starts_ms": STR$(CLNG(now - 86400000)) }))
+    TESTKIT.EQ(r{"status"}, 422, "a date in the past is refused")
+    DIM later AS STRING = Data(Ask("POST", "/api/meetings", host, JSON.STRINGIFY$({ "title": "Later", "starts_ms": STR$(CLNG(now + 2592000000)) }))){"token"}
+    DIM info AS MAP = Data(Ask("GET", "/api/meeting/" + later, nobody))
+    TESTKIT.EQ(info{"starts_ms"}, now + 2592000000, "the lobby knows the date")
+    TESTKIT.ISFALSE(MAP.EXISTS(info, "host") ORELSE MAP.EXISTS(info, "minutes"), "a guest sees neither account nor minutes")
+    DIM entry$ = JSON.STRINGIFY$({ "token": later, "name": "Anna", "consent": TRUE })
+    TESTKIT.EQ(Ask("POST", "/api/join", nobody, entry$){"status"}, 425, "guests are too early")
+    TESTKIT.EQ(Ask("POST", "/api/join", host, entry$){"status"}, 200, "the host may try it out")
+    DIM soon AS STRING = Data(Ask("POST", "/api/meetings", host, JSON.STRINGIFY$({ "title": "Soon", "starts_ms": STR$(CLNG(now + 600000)) }))){"token"}
+    TESTKIT.EQ(Ask("POST", "/api/join", nobody, JSON.STRINGIFY$({ "token": soon, "name": "Anna", "consent": TRUE })){"status"}, 200, "guests may come a little early")
+    r = Ask("POST", "/api/meetings", host, JSON.STRINGIFY$({ "token": later, "title": "Later", "starts_ms": STR$(CLNG(now + 2678400000)) }))
+    info = Data(Ask("GET", "/api/meeting/" + later, nobody))
+    TESTKIT.EQ(info{"starts_ms"}, now + 2678400000, "a date moves, the link stays")
+    ' The clock is moved by moving the calls: both were tried out long ago.
+    DIM db AS DOUBLE = SQL.OPEN(PATH.JOIN$(gRun$, "data/meet.db"))
+    SQL.EXEC(db, "UPDATE people SET seen_ms = seen_ms - 259200000 WHERE meeting_id IN (SELECT id FROM meetings WHERE title IN ('Later', 'Soon'))")
+    SQL.EXEC(db, "UPDATE meetings SET created_ms = created_ms - 2592000000 WHERE title = 'Later'")
+    r = Ask("GET", "/worker/next", worker)
+    info = Data(Ask("GET", "/api/meeting/" + later, nobody))
+    TESTKIT.EQ(info{"ended_ms"}, 0, "an early visit and an old link do not end it")
+    SQL.EXEC(db, "UPDATE people SET seen_ms = " + STR$(CLNG(now - 8000000)) + " WHERE meeting_id IN (SELECT id FROM meetings WHERE title = 'Soon')")
+    SQL.EXEC(db, "UPDATE meetings SET starts_ms = " + STR$(CLNG(now - 9000000)) + " WHERE title = 'Soon'")
+    r = Ask("GET", "/worker/next", worker)
+    TESTKIT.NE(Data(Ask("GET", "/api/meeting/" + soon, nobody)){"ended_ms"}, 0, "it ends when everyone has left")
+    SQL.EXEC(db, "UPDATE meetings SET starts_ms = " + STR$(CLNG(now - 90000000)) + " WHERE title = 'Later'")
+    TESTKIT.EQ(Ask("POST", "/api/join", host, entry$){"status"}, 410, "a day after its date it is over")
+
+    TESTKIT.SUITE("more hosts")
+    TESTKIT.EQ(Ask("POST", "/api/hosts", nobody, JSON.STRINGIFY$({ "name": "Vera" })){"status"}, 403, "a stranger cannot invite hosts")
+    DIM link$ = Data(Ask("POST", "/api/hosts", host, JSON.STRINGIFY$({ "name": "Vera" }))){"token"}
+    TESTKIT.EQ(Ask("POST", "/api/login", nobody, JSON.STRINGIFY$({ "name": "Vera", "password": "anything at all" })){"status"}, 401, "an invited name cannot sign in yet")
+    TESTKIT.EQ(Ask("POST", "/api/login", nobody, JSON.STRINGIFY$({ "invite": link$, "password": "short" })){"status"}, 422, "a short password is refused")
+    TESTKIT.EQ(Ask("POST", "/api/login", nobody, JSON.STRINGIFY$({ "invite": link$, "password": "a long password" })){"status"}, 200, "the link sets a password")
+    TESTKIT.EQ(Ask("POST", "/api/login", nobody, JSON.STRINGIFY$({ "invite": link$, "password": "another password" })){"status"}, 410, "the link works once")
+    r = Ask("POST", "/api/login", nobody, JSON.STRINGIFY$({ "name": "Vera", "password": "a long password" }))
+    DIM vera AS MAP = { "Cookie": "jdwsession=" + JDWEB.COOKIE_OF$(r, "jdwsession") }
+    DIM hers AS MAP = Data(Ask("GET", "/api/meetings", vera))
+    TESTKIT.EQ(LEN(hers{"meetings"}), 0, "a host sees only own calls")
+    TESTKIT.ISFALSE(MAP.EXISTS(hers, "hosts"), "and no other hosts")
+    TESTKIT.EQ(Ask("POST", "/api/hosts", vera, JSON.STRINGIFY$({ "name": "Eve" })){"status"}, 403, "only the first host invites hosts")
+    DIM made AS MAP = Data(Ask("POST", "/api/meetings", vera, JSON.STRINGIFY$({ "title": "Vera's" })))
+    r = Ask("POST", "/api/meetings/end", host, JSON.STRINGIFY$({ "token": made{"token"} }))
+    TESTKIT.EQ(Data(Ask("GET", "/api/meeting/" + made{"token"}, nobody)){"ended_ms"}, 0, "nobody ends the call of another host")
+    r = Ask("POST", "/api/meetings", vera, JSON.STRINGIFY$({ "token": later, "title": "Mine", "starts_ms": STR$(CLNG(now + 86400000)) }))
+    TESTKIT.EQ(r{"status"}, 404, "nobody moves the call of another host")
+    r = Ask("POST", "/api/meetings/end", vera, JSON.STRINGIFY$({ "token": made{"token"} }))
+    r = Ask("POST", "/worker/archived", worker, JSON.STRINGIFY$({ "meeting": made{"id"}, "minutes": "# It's decided", "transcript": "Vera: it's so" }))
+    TESTKIT.EQ(Data(Ask("GET", "/api/meeting/" + made{"token"}, vera)){"minutes"}, "# It's decided", "the host gets the minutes")
+    TESTKIT.ISFALSE(MAP.EXISTS(Data(Ask("GET", "/api/meeting/" + made{"token"}, host)), "minutes"), "another host does not")
+    TESTKIT.EQ(Data(Ask("GET", "/api/meeting/" + made{"token"}, vera)){"transcript"}, "Vera: it's so", "and the transcript")
+    r = Ask("POST", "/api/meetings/end", host, JSON.STRINGIFY$({ "token": made{"token"}, "remove": TRUE }))
+    TESTKIT.EQ(r{"status"}, 404, "nobody removes the call of another host")
+    r = Ask("POST", "/api/meetings/end", vera, JSON.STRINGIFY$({ "token": made{"token"}, "remove": TRUE }))
+    TESTKIT.EQ(Ask("GET", "/api/meeting/" + made{"token"}, vera){"status"}, 404, "a host removes an ended call")
+    TESTKIT.EQ(Ask("POST", "/api/hosts/remove", vera, JSON.STRINGIFY$({ "name": "Host" })){"status"}, 403, "a host removes nobody")
+    r = Ask("POST", "/api/hosts/remove", host, JSON.STRINGIFY$({ "name": "Vera" }))
+    TESTKIT.EQ(Ask("GET", "/api/meetings", vera){"status"}, 401, "a removed host is signed out")
+    TESTKIT.EQ(Ask("POST", "/api/login", nobody, JSON.STRINGIFY$({ "name": "Vera", "password": "a long password" })){"status"}, 401, "and cannot come back")
+    SQL.CLOSE(db)
+
+    TESTKIT.SUITE("hardening")
+    TESTKIT.EQ(HMACSHA1.BASE64$("Jefe", "what do ya want for nothing?"), "7/zfauXrL6LSdBbV8YTfnCWafHk=", "HMAC-SHA1, RFC 2202 case 2")
+    DIM turn AS MAP = a{"ice"}[0]
+    TESTKIT.EQ(turn{"credential"}, HMACSHA1.BASE64$("turn-secret", turn{"username"}), "a participant gets TURN credentials")
+    r = Ask("POST", "/api/login", nobody, JSON.STRINGIFY$({ "name": "Stranger", "password": "x" }))
+    TESTKIT.EQ(r{"status"}, 401, "a stranger cannot claim an account")
+    r = Ask("POST", "/api/login", nobody, JSON.STRINGIFY$({ "name": "Host", "password": "wrong" }))
+    TESTKIT.EQ(JDWEB.COOKIE_OF$(r, "jdwsession"), "", "a wrong password gives no session")
+    anna{"X-Meet-Key"} = a{"key"}
+    r = Ask("POST", "/api/sync", anna, "{" + CHR$(34) + "send" + CHR$(34) + ":[1,null,{}],"  + CHR$(34) + "state" + CHR$(34) + ":7}")
+    TESTKIT.EQ(r{"status"}, 200, "odd signals are passed over")
+    r = Ask("POST", "/api/sync", anna, "[broken")
+    TESTKIT.EQ(r{"status"}, 200, "a broken body does no harm")
+    r = Ask("POST", "/api/join", nobody, JSON.STRINGIFY$({ "token": "' OR 1=1 --", "name": "X", "consent": TRUE }))
+    TESTKIT.EQ(r{"status"}, 404, "quotes in a token stay text")
+    r = Ask("GET", "/", nobody)
+    DIM policy$ = "" + (r{"headers"}{"content-security-policy"} ?? "")
+    TESTKIT.ISTRUE(INSTR(policy$, "frame-ancestors 'none'") > 0, "the pages carry the content policy")
+    r = Ask("GET", "/static/..%2fmeet.json", nobody)
+    TESTKIT.NE(r{"status"}, 200, "no way out of the static folder")
+    r = Ask("POST", "/worker/archived", worker, JSON.STRINGIFY$({ "meeting": meeting_id }))
+    DIM left AS MAP = Data(Ask("GET", "/worker/record/" + STR$(meeting_id), worker))
+    TESTKIT.EQ(LEN(left{"entries"}) + LEN(left{"clips"}) + LEN(left{"people"}), 0, "an archived call leaves no content")
+    TESTKIT.ISFALSE(FILE.EXISTS(PATH.JOIN$(gRun$, "data/m" + STR$(meeting_id) + "/clip" + STR$(clip_id) + ".wav")), "its sound is deleted")
+ENDSUB
+
+DIM gFailed AS DOUBLE = 1
+IF ServerUp() THEN
+    TRY
+        Checks()
+    CATCH
+        TESTKIT.ISTRUE(FALSE, "stopped: " + ERRMSG$ + " " + STACK$)
+    ENDTRY
+    TRY
+        gFailed = TESTKIT.REPORT()
+    CATCH
+        PRINT ERRMSG$
+    ENDTRY
+ELSE
+    PRINT "the server did not start"
+ENDIF
+DIM gKilled AS BOOLEAN = OS.KILL(gPid)
+IF gFailed > 0 THEN END 1

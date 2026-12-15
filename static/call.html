@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jdMeet</title><link rel="manifest" href="/static/manifest.json"><link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/style.css"></head><body>
+<main id="lobby" class="login"><h1 id="title">Call</h1><p id="when">jdMeet</p>
+<form><label for="name">Dein Name</label><input id="name" name="name" maxlength="40" autocomplete="name" required>
+<label class="row" id="consent"><input type="checkbox" name="consent" required>
+<span>Ich bin einverstanden: <span id="terms"></span></span></label>
+<p class="error" role="alert"></p><button class="main">Beitreten</button></form><button id="ics" type="button" hidden>In den Kalender</button></main>
+<main id="call" hidden>
+<header><h1>jdMeet</h1><b id="heading"></b><span class="spacer"></span><span id="status" class="note" role="status"></span></header>
+<section id="tiles"></section>
+<aside><div id="log" aria-live="polite"></div>
+<form><input name="text" placeholder="Nachricht, oder: Claude, ..." aria-label="Nachricht" autocomplete="off"><button class="cyan">Senden</button></form></aside>
+<footer><button id="mic">Mikro aus</button><button id="cam">Kamera aus</button><button id="screen">Bildschirm teilen</button>
+<button id="voice">Claudes Stimme aus</button><button id="leave" class="danger">Verlassen</button></footer></main>
+<script src="/static/invite.js"></script><script src="/static/call.js"></script></body></html>

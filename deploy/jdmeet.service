@@ -1,0 +1,49 @@
+[Unit]
+Description=jdMeet meeting server
+After=network.target
+
+[Service]
+Type=simple
+User=jdmeet
+Group=jdmeet
+WorkingDirectory=/var/lib/jdmeet
+EnvironmentFile=/etc/jdmeet.env
+ExecStart=/opt/jdmeet/jdBasic /opt/jdmeet/meet.jdb
+Restart=always
+RestartSec=3
+StateDirectory=jdmeet
+StateDirectoryMode=0700
+UMask=0077
+MemoryMax=1G
+TasksMax=128
+CPUQuota=100%
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProcSubset=pid
+PrivateTmp=true
+PrivateDevices=true
+PrivateUsers=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/8
+
+[Install]
+WantedBy=multi-user.target
