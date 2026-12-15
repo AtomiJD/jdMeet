@@ -126,4 +126,4 @@ and pictures stays in the archive of the worker only for the hosts under "keep" 
 - What was said, shown and written, except the minutes, leaves the server once the call is
   archived, or at its end when Claude was not in it.
 
-The font is Fira Code, see `static/firacode-LICENSE.txt`.
+
