@@ -126,4 +126,7 @@ and pictures stays in the archive of the worker only for the hosts under "keep" 
 - What was said, shown and written, except the minutes, leaves the server once the call is
   archived, or at its end when Claude was not in it.
 
+## License
 
+MIT, see `LICENSE`. The font Fira Code has its own license, see
+`static/firacode-LICENSE.txt`.
